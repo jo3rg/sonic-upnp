@@ -1,0 +1,45 @@
+[package]
+name = "sonic-upnp"
+version = "0.2.0"
+edition = "2024"
+description = "Performance-optimized UPnP/DLNA audio server for QNAP NAS"
+license = "AGPL-3.0-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+lofty = "0.22"
+lru = "0.12"
+notify = { version = "7", default-features = false, features = ["macos_kqueue"] }
+percent-encoding = "2"
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.8"
+rayon = "1"
+redb = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+socket2 = "0.5"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sonic UPnP Configuration</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="pin-gate" class="pin-gate hidden" role="dialog" aria-modal="true" aria-labelledby="pin-gate-title">
+    <form id="pin-login-form" class="pin-card">
+      <h1 id="pin-gate-title">Sonic UPnP</h1>
+      <p class="muted">Enter the administration PIN to access server settings.</p>
+      <label class="field">
+        <span>PIN code</span>
+        <input id="pin-login-input" type="password" autocomplete="current-password" required>
+      </label>
+      <p id="pin-login-error" class="form-error" aria-live="polite"></p>
+      <div class="row-end">
+        <button type="submit" class="btn btn-primary">Unlock</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-id">
+        <strong id="hdr-name">Sonic UPnP</strong>
+        <span id="hdr-badge" class="badge badge-idle">Loading</span>
+        <span id="hdr-meta" class="mono muted"></span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-rescan" type="button" class="btn btn-primary">Rescan</button>
+        <button id="btn-rescan-full" type="button" class="btn btn-secondary">Full rescan</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+    <nav class="tabs" aria-label="Configuration sections">
+      <button type="button" class="tab active" data-tab="overview">Overview</button>
+      <button type="button" class="tab" data-tab="browsetree">Browse tree</button>
+      <button type="button" class="tab" data-tab="folders">Folders</button>
+      <button type="button" class="tab" data-tab="audio">Audio &amp; DSP</button>
+      <button type="button" class="tab" data-tab="indexing">Indexing &amp; display</button>
+      <button type="button" class="tab" data-tab="radio">Internet radio</button>
+      <button type="button" class="tab" data-tab="rules">Rules &amp; control points</button>
+      <button type="button" class="tab" data-tab="system">System</button>
+    </nav>
+
+    <main class="work">
+      <!-- OVERVIEW -->
+      <section id="tab-overview" class="panel">
+        <div class="stats-grid" aria-label="Library metrics">
+          <div class="stat"><span class="stat-label">Tracks</span><strong id="st-tracks" class="num">0</strong></div>
+          <div class="stat"><span class="stat-label">Albums</span><strong id="st-albums" class="num">0</strong></div>
+          <div class="stat"><span class="stat-label">Album artists</span><strong id="st-artists" class="num">0</strong></div>
+          <div class="stat"><span class="stat-label">FLAC tracks</span><strong id="st-flac" class="num">0</strong></div>
+          <div class="stat"><span class="stat-label">DSD tracks</span><strong id="st-dsd" class="num">0</strong></div>
+          <div class="stat"><span class="stat-label">Artwork cached</span><strong id="st-art" class="num">0</strong></div>
+          <div class="stat"><span class="stat-label">Library size</span><strong id="st-size" class="num">0 B</strong></div>
+          <div class="stat"><span class="stat-label">Last scan</span><strong id="st-scan-ms" class="num">—</strong></div>
+        </div>
+
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head">
+              <h2>Server endpoints &amp; state</h2>
+              <span id="st-observed" class="muted small"></span>
+            </div>
+            <dl class="kv">
+              <dt>UPnP Description</dt><dd><code id="st-desc-url">—</code></dd>
+              <dt>Device UDN</dt><dd><code id="st-udn">—</code></dd>
+              <dt>SystemUpdateID</dt><dd><code id="st-update-id">1</code></dd>
+              <dt>FFmpeg transcode engine</dt><dd id="st-ffmpeg">Checking…</dd>
+              <dt>Scan state</dt><dd id="st-scan-detail">Idle</dd>
+              <dt>Indexing errors</dt><dd id="st-err-count">0</dd>
+              <dt>RadioBrowser stations</dt><dd id="st-radio-count">0</dd>
+            </dl>
+          </div>
+
+          <div class="block">
+            <div class="block-head">
+              <h2>Audio formats</h2>
+            </div>
+            <table class="data-table">
+              <thead><tr><th>Format</th><th class="num">Tracks</th></tr></thead>
+              <tbody id="fmt-tbody">
+                <tr><td colspan="2" class="muted">No tracks indexed yet. Add a music folder to begin.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="block">
+          <div class="block-head">
+            <h2>Recent UPnP control points</h2>
+            <button id="btn-clear-cp" type="button" class="btn btn-quiet">Clear list</button>
+          </div>
+          <table class="data-table">
+            <thead><tr><th>IP address</th><th>User-Agent</th><th class="num">Requests</th><th>Last seen</th></tr></thead>
+            <tbody id="cp-tbody">
+              <tr><td colspan="4" class="muted">Control points will appear here once a UPnP client browses or streams from this server.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- BROWSE TREE -->
+      <section id="tab-browsetree" class="panel hidden">
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2>UPnP Browse Tree</h2>
+              <p class="muted small">Customize the container hierarchy exposed to UPnP control points. Uses the directives (<code class="inline">{_a_to_z_}</code>, <code class="inline">{_no_track_list_}</code>).</p>
+            </div>
+            <div class="btn-group">
+              <button id="bt-mode-visual" type="button" class="btn btn-secondary active-toggle">Visual</button>
+              <button id="bt-mode-raw" type="button" class="btn btn-secondary">Plain text</button>
+              <button id="bt-add-root" type="button" class="btn btn-secondary">+ Add top container</button>
+              <button id="bt-reset" type="button" class="btn btn-quiet">Reset defaults</button>
+              <button id="bt-save" type="button" class="btn btn-primary">Save tree</button>
+            </div>
+          </div>
+
+          <div id="bt-visual-wrap" class="tree-editor"></div>
+          <div id="bt-raw-wrap" class="hidden">
+            <label class="field">
+              <span>Browse tree definition (one path per line, backslash-delimited)</span>
+              <textarea id="bt-raw-text" class="code-area" rows="22" spellcheck="false"></textarea>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- FOLDERS -->
+      <section id="tab-folders" class="panel hidden">
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head">
+              <h2>Watched music folders</h2>
+              <button id="btn-browse-media" type="button" class="btn btn-primary">Add folder…</button>
+            </div>
+            <p class="muted small">Audio files in these folders and subfolders are scanned in parallel.</p>
+            <ul id="media-folder-list" class="folder-list"></ul>
+            <div class="inline-add">
+              <input id="media-folder-manual" type="text" placeholder="/share/Multimedia/Music" aria-label="Music folder path">
+              <button id="btn-add-media-manual" type="button" class="btn btn-secondary">Add path</button>
+            </div>
+          </div>
+
+          <div class="block">
+            <div class="block-head">
+              <h2>Playlist folders</h2>
+              <button id="btn-browse-playlist" type="button" class="btn btn-secondary">Add folder…</button>
+            </div>
+            <p class="muted small">M3U, M3U8, and PLS files found here (or inside music folders) appear under Playlists.</p>
+            <ul id="playlist-folder-list" class="folder-list"></ul>
+            <div class="inline-add">
+              <input id="playlist-folder-manual" type="text" placeholder="/share/Multimedia/Playlists" aria-label="Playlist folder path">
+              <button id="btn-add-playlist-manual" type="button" class="btn btn-secondary">Add path</button>
+            </div>
+          </div>
+        </div>
+        <div class="row-end">
+          <button type="button" class="btn btn-primary js-save-config">Save folders &amp; rescan</button>
+        </div>
+      </section>
+
+      <!-- AUDIO & DSP -->
+      <section id="tab-audio" class="panel hidden">
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head"><h2>Per-format streaming mode</h2></div>
+            <p class="muted small">Choose direct bit-perfect streaming (<code class="inline">as is</code>), native Rust DSD-over-PCM (<code class="inline">DoP</code>), or on-the-fly FFmpeg transcoding.</p>
+            <table class="data-table">
+              <thead><tr><th>Extension</th><th>Stream mode</th></tr></thead>
+              <tbody id="stream-fmt-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><h2>ReplayGain &amp; output limits</h2></div>
+            <div class="form-stack">
+              <label class="field">
+                <span>ReplayGain mode</span>
+                <select id="cfg-rg-mode">
+                  <option value="off">Disabled</option>
+                  <option value="track">Track Gain</option>
+                  <option value="album">Album Gain</option>
+                </select>
+              </label>
+              <label class="check"><input id="cfg-rg-24bit" type="checkbox"> Increase PCM bit depth to 24-bit when applying ReplayGain</label>
+              <div class="grid-2">
+                <label class="field">
+                  <span>Preamp with ReplayGain (dB)</span>
+                  <input id="cfg-rg-active-db" type="number" step="0.5" min="-20" max="20">
+                </label>
+                <label class="field">
+                  <span>Preamp without ReplayGain (dB)</span>
+                  <input id="cfg-rg-inactive-db" type="number" step="0.5" min="-20" max="20">
+                </label>
+              </div>
+              <div class="grid-3">
+                <label class="field">
+                  <span>Max bits</span>
+                  <select id="cfg-max-bits">
+                    <option value="0">(any bits)</option>
+                    <option value="16">16 Bit</option>
+                    <option value="24">24 Bit</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Max frequency</span>
+                  <select id="cfg-max-freq">
+                    <option value="0">(any frequency)</option>
+                    <option value="44100">44.1 kHz</option>
+                    <option value="48000">48 kHz</option>
+                    <option value="88200">88.2 kHz</option>
+                    <option value="96000">96 kHz</option>
+                    <option value="192000">192 kHz</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Max channels</span>
+                  <select id="cfg-max-ch">
+                    <option value="0">(any channels)</option>
+                    <option value="2">2 channels</option>
+                  </select>
+                </label>
+              </div>
+              <div class="grid-2">
+                <label class="field">
+                  <span>MP3 transcoding bitrate</span>
+                  <select id="cfg-mp3-br">
+                    <option value="128">128 kbps</option>
+                    <option value="192">192 kbps</option>
+                    <option value="256">256 kbps</option>
+                    <option value="320">320 kbps</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>FFmpeg binary path (blank = auto-detect)</span>
+                  <input id="cfg-ffmpeg-path" type="text" placeholder="/usr/bin/ffmpeg">
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="row-end">
+          <button type="button" class="btn btn-primary js-save-config">Save audio settings</button>
+        </div>
+      </section>
+
+      <!-- INDEXING & DISPLAY -->
+      <section id="tab-indexing" class="panel hidden">
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head"><h2>General &amp; indexing</h2></div>
+            <div class="form-stack">
+              <label class="field">
+                <span>UPnP friendly name</span>
+                <input id="cfg-name" type="text">
+              </label>
+              <div class="grid-2">
+                <label class="field">
+                  <span>UPnP port (restart required)</span>
+                  <input id="cfg-upnp-port" type="number" min="1024" max="65535">
+                </label>
+                <label class="field">
+                  <span>Web UI port (restart required)</span>
+                  <input id="cfg-web-port" type="number" min="1024" max="65535">
+                </label>
+              </div>
+              <label class="check"><input id="cfg-watch" type="checkbox"> Monitor folders for real-time changes (inotify)</label>
+              <label class="field">
+                <span>Forced periodic rescan interval (minutes, 0 = disabled)</span>
+                <input id="cfg-interval" type="number" min="0" max="10080">
+              </label>
+              <label class="field">
+                <span>'The' Artist &amp; Album handling</span>
+                <select id="cfg-the">
+                  <option value="smart">Smart: generate missing sorting tags</option>
+                  <option value="convert_to_suffix">Convert to [value], The</option>
+                  <option value="leave_as_is">Leave as is</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Multi-disc album handling</span>
+                <select id="cfg-multidisc">
+                  <option value="combine_as_one">Combine Multi-Disc Albums as One</option>
+                  <option value="show_as_disc_x">Show as 'Album, Disc x'</option>
+                  <option value="remove_disc_x">Remove 'Disc x' if Present</option>
+                  <option value="leave_untouched">Leave Album Tag Untouched</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Album defined by folder</span>
+                <select id="cfg-album-folder">
+                  <option value="auto">Auto (albums without disc count or single disc)</option>
+                  <option value="always">Always</option>
+                  <option value="never">Never</option>
+                </select>
+              </label>
+              <label class="check"><input id="cfg-fill-aa" type="checkbox"> Fill missing Album Artist tags (Compilations = Various Artists)</label>
+              <label class="check"><input id="cfg-fill-artist" type="checkbox"> Fill missing Artist tags from Album Artist</label>
+              <label class="check"><input id="cfg-combine-artists" type="checkbox"> Combine duplicate &amp; similar artists (case/punctuation folding)</label>
+              <label class="check"><input id="cfg-tpe2-orch" type="checkbox"> Read MP3 ID3v2 TPE2 as Orchestra</label>
+              <div class="field">
+                <span>Indexed file types</span>
+                <div id="include-formats-grid" class="check-grid"></div>
+              </div>
+              <label class="field">
+                <span>Custom database fields (one tag name per line; available in Browse tree)</span>
+                <textarea id="cfg-db-fields" class="code-area" rows="4" spellcheck="false"></textarea>
+              </label>
+            </div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><h2>Display &amp; artwork</h2></div>
+            <div class="form-stack">
+              <label class="field">
+                <span>Sorting tag handling</span>
+                <select id="cfg-sort-tag">
+                  <option value="use_sort_to_order">Use Sort to Order Display</option>
+                  <option value="display_both">Display in Sort and Non-Sort Locations</option>
+                  <option value="ignore_sort">Ignore Sort Values</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>A to Z selection grouping</span>
+                <select id="cfg-az">
+                  <option value="single">A, B, C…</option>
+                  <option value="two">AB, CD, EF…</option>
+                  <option value="three">ABC, DEF, GHI…</option>
+                  <option value="four">ABCD, EFGH, IJKL…</option>
+                  <option value="five">ABCDE, FGHIJ, KLMNO…</option>
+                </select>
+              </label>
+              <label class="check"><input id="cfg-track-prefix" type="checkbox"> [track #] - [title] for album tracks</label>
+              <label class="check"><input id="cfg-va-prefix" type="checkbox"> [artist] - [title] for Various Artist album tracks</label>
+              <label class="check"><input id="cfg-title-artist" type="checkbox"> [title] - [artist] for Title listing</label>
+              <label class="check"><input id="cfg-album-artist" type="checkbox"> [album] - [artist] for Album listing</label>
+              <label class="check"><input id="cfg-md-track-prefix" type="checkbox"> Multi-Disc albums show as '[Disc].[Track] [Title]'</label>
+              <label class="check"><input id="cfg-all-shuffle" type="checkbox"> Show [All Tracks] and [Shuffle Tracks] items</label>
+              <label class="check"><input id="cfg-upstream-art" type="checkbox"> UpStream Artwork (bubble cover art to parent containers)</label>
+              <label class="check"><input id="cfg-cat-icons" type="checkbox"> Show built-in category &amp; A–Z icons on UPnP containers</label>
+              <label class="check"><input id="cfg-contrib-main" type="checkbox"> Include Contributing Artists under Album Artist</label>
+              <div class="grid-2">
+                <label class="field">
+                  <span>Hide main-view albums</span>
+                  <select id="cfg-hide-albums">
+                    <option value="0">(never hide)</option>
+                    <option value="1">Containing 1 track</option>
+                    <option value="2">Containing 2 tracks or less</option>
+                    <option value="3">Containing 3 tracks or less</option>
+                    <option value="4">Containing 4 tracks or less</option>
+                    <option value="5">Containing 5 tracks or less</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Dynamic playlist item count</span>
+                  <input id="cfg-dyn-count" type="number" min="10" max="1000">
+                </label>
+              </div>
+              <div class="grid-3">
+                <label class="field">
+                  <span>Album art max size</span>
+                  <select id="cfg-art-size">
+                    <option value="0">Original size</option>
+                    <option value="300">300 x 300</option>
+                    <option value="500">500 x 500</option>
+                    <option value="750">750 x 750</option>
+                    <option value="1000">1000 x 1000</option>
+                    <option value="1500">1500 x 1500</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Browse thumbnail size</span>
+                  <select id="cfg-thumb-size">
+                    <option value="0">No resize</option>
+                    <option value="150">150 x 150</option>
+                    <option value="200">200 x 200</option>
+                    <option value="300">300 x 300</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Album art format</span>
+                  <select id="cfg-art-fmt">
+                    <option value="original">Original format</option>
+                    <option value="jpeg">JPEG</option>
+                    <option value="png">PNG</option>
+                    <option value="webp">WebP</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="row-end">
+          <button type="button" class="btn btn-primary js-save-config">Save indexing &amp; display settings</button>
+        </div>
+      </section>
+
+      <!-- INTERNET RADIO -->
+      <section id="tab-radio" class="panel hidden">
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head">
+              <h2>RadioBrowser directory</h2>
+              <button id="btn-refresh-radio" type="button" class="btn btn-secondary">Refresh stations</button>
+            </div>
+            <div class="form-stack">
+              <label class="check"><input id="cfg-rb-enable" type="checkbox"> Enable RadioBrowser top stations in UPnP Internet Radio</label>
+              <label class="field">
+                <span>Country code filter (e.g. DE, AT, GB, US — blank = worldwide)</span>
+                <input id="cfg-rb-country" type="text" maxlength="2" placeholder="DE">
+              </label>
+              <label class="field">
+                <span>TuneIn username (optional)</span>
+                <input id="cfg-tunein" type="text">
+              </label>
+            </div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><h2>Manual internet radio streams</h2></div>
+            <p class="muted small">One station per line, format: <code class="inline">https://stream.example.com/live.mp3|Station Name</code></p>
+            <textarea id="cfg-user-radio" class="code-area" rows="10" spellcheck="false" aria-label="Manual internet radio streams"></textarea>
+          </div>
+        </div>
+        <div class="row-end">
+          <button type="button" class="btn btn-primary js-save-config">Save radio settings</button>
+        </div>
+      </section>
+
+      <!-- RULES & CONTROL POINTS -->
+      <section id="tab-rules" class="panel hidden">
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head"><h2>Library exclusions</h2></div>
+            <p class="muted small">One rule per line: <code class="inline">genre:=pop</code>, <code class="inline">artist:=...</code>, <code class="inline">[excludeall]</code>, <code class="inline">[24bit]</code>, <code class="inline">[&gt;48khz]</code></p>
+            <textarea id="cfg-exclusions" class="code-area" rows="8" spellcheck="false" aria-label="Library exclusion rules"></textarea>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><h2>User rename list (tag mapping)</h2></div>
+            <p class="muted small">Map tag values on scan: <code class="inline">genre:=Pop/Rock:=Pop</code></p>
+            <textarea id="cfg-renames" class="code-area" rows="8" spellcheck="false" aria-label="User tag rename mappings"></textarea>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head">
+              <h2>Control point overrides</h2>
+              <button id="btn-reset-overrides" type="button" class="btn btn-quiet">Load defaults</button>
+            </div>
+            <p class="muted small">Section headers like <code class="inline">=PLAYSTATION 3</code> followed by <code class="inline">[ForceToWAVE]</code>, <code class="inline">[ForceToLPCM]</code>, <code class="inline">[ForceToMP3]</code>, <code class="inline">[SimpleBrowse]</code>, <code class="inline">[NoBrowse]</code>.</p>
+            <textarea id="cfg-cp-overrides" class="code-area" rows="10" spellcheck="false" aria-label="Control point overrides"></textarea>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><h2>Allowed &amp; blocked control points</h2></div>
+            <div class="form-stack">
+              <label class="field">
+                <span>Allowed control points (blank = allow all; IP or User-Agent per line)</span>
+                <textarea id="cfg-cp-allowed" class="code-area" rows="4" spellcheck="false"></textarea>
+              </label>
+              <label class="field">
+                <span>Blocked control points (IP or User-Agent per line)</span>
+                <textarea id="cfg-cp-blocked" class="code-area" rows="4" spellcheck="false"></textarea>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="row-end">
+          <button type="button" class="btn btn-primary js-save-config">Save rules &amp; overrides</button>
+        </div>
+      </section>
+
+      <!-- SYSTEM -->
+      <section id="tab-system" class="panel hidden">
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head"><h2>Custom container images</h2></div>
+            <p class="muted small">Upload PNG/JPEG/WebP icons for custom browse tree containers.</p>
+            <form id="image-upload-form" class="inline-add">
+              <input id="image-upload-input" type="file" accept="image/png,image/jpeg,image/webp" aria-label="Select custom container image" required>
+              <button type="submit" class="btn btn-secondary">Upload image</button>
+            </form>
+            <div id="user-images-grid" class="images-grid"></div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><h2>Additional UPnP instances</h2></div>
+            <p class="muted small">Define extra UPnP server instances with dedicated ports and folder scopes (restart to bind new ports).</p>
+            <div id="instances-list" class="folder-list"></div>
+            <div class="inline-add">
+              <input id="new-inst-name" type="text" placeholder="Classical Library" aria-label="New instance name">
+              <input id="new-inst-port" type="number" placeholder="26127" aria-label="New instance UPnP port" style="max-width:110px">
+              <button id="btn-add-instance" type="button" class="btn btn-secondary">+ Add instance</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head"><h2>Configuration backup &amp; restore</h2></div>
+            <div class="btn-group">
+              <a href="/api/backup/export" class="btn btn-secondary">Download backup JSON</a>
+              <label class="btn btn-secondary file-btn">
+                Restore JSON…
+                <input id="backup-import-input" type="file" accept="application/json" hidden>
+              </label>
+            </div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><h2>Web UI PIN protection</h2></div>
+            <form id="pin-set-form" class="form-stack">
+              <div class="grid-2">
+                <label class="field"><span>Current PIN (if set)</span><input id="pin-cur" type="password"></label>
+                <label class="field"><span>New PIN (blank = disable)</span><input id="pin-new" type="password"></label>
+              </div>
+              <div class="row-end"><button type="submit" class="btn btn-secondary">Update PIN</button></div>
+            </form>
+          </div>
+        </div>
+
+        <div class="block">
+          <div class="block-head">
+            <h2>Indexing errors</h2>
+            <button id="btn-clear-errors" type="button" class="btn btn-quiet">Clear log</button>
+          </div>
+          <pre id="errors-pre" class="log-box">No indexing errors recorded.</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- FOLDER BROWSER DIALOG -->
+  <dialog id="fs-dialog" class="dialog" aria-labelledby="fs-dialog-title">
+    <div class="dialog-head">
+      <h2 id="fs-dialog-title">Select folder</h2>
+      <button type="button" class="btn btn-quiet" id="fs-close">Close</button>
+    </div>
+    <div class="fs-bar">
+      <button type="button" class="btn btn-secondary" id="fs-up">Up one level</button>
+      <code id="fs-cur-path" class="fs-path">/</code>
+      <span id="fs-file-count" class="muted small"></span>
+    </div>
+    <div id="fs-error" class="form-error"></div>
+    <ul id="fs-dir-list" class="fs-list"></ul>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-quiet" id="fs-cancel">Cancel</button>
+      <button type="button" class="btn btn-primary" id="fs-select">Add this folder</button>
+    </div>
+  </dialog>
+
+  <!-- INSTANCE EDITOR DIALOG -->
+  <dialog id="inst-dialog" class="dialog" aria-labelledby="inst-dialog-title">
+    <div class="dialog-head">
+      <h2 id="inst-dialog-title">Edit UPnP instance</h2>
+      <button type="button" class="btn btn-quiet" id="inst-close">Close</button>
+    </div>
+    <div class="form-stack">
+      <div class="grid-2">
+        <label class="field"><span>Instance name</span><input id="inst-edit-name" type="text"></label>
+        <label class="field"><span>UPnP port</span><input id="inst-edit-port" type="number" min="1024" max="65535"></label>
+      </div>
+      <label class="check"><input id="inst-edit-enabled" type="checkbox"> Enabled</label>
+      <label class="field"><span>Media folders (one path per line)</span><textarea id="inst-edit-folders" class="code-area" rows="3" spellcheck="false"></textarea></label>
+      <label class="field"><span>Exclusions (one rule per line)</span><textarea id="inst-edit-exclusions" class="code-area" rows="3" spellcheck="false"></textarea></label>
+      <label class="field"><span>Custom Browse Tree (blank = inherit default)</span><textarea id="inst-edit-tree" class="code-area" rows="6" spellcheck="false"></textarea></label>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-quiet" id="inst-cancel">Cancel</button>
+      <button type="button" class="btn btn-primary" id="inst-save">Save instance</button>
+    </div>
+  </dialog>
+
+  <!-- CONFIRMATION DIALOG -->
+  <dialog id="confirm-dialog" class="dialog dialog-sm" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">Confirm action</h2>
+    <p id="confirm-body" class="muted"></p>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-quiet" id="confirm-cancel">Cancel</button>
+      <button type="button" class="btn btn-danger" id="confirm-ok">Confirm</button>
+    </div>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

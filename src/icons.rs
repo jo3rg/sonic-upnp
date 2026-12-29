@@ -1,0 +1,207 @@
+use image::{ImageFormat, Rgba, RgbaImage};
+use std::io::Cursor;
+use std::path::Path;
+
+/// Map a container title (e.g. "Album Artist", "A", "0-9", "Genre") to a safe icon slug.
+pub fn category_slug(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if cleaned.is_empty() {
+        "Folder".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Look up a user-uploaded custom image matching a container title (case-insensitive stem match).
+pub fn find_user_image(user_images_dir: &Path, title: &str) -> Option<String> {
+    let slug = category_slug(title).to_ascii_lowercase();
+    let raw_low = title.trim().to_ascii_lowercase();
+    let rd = std::fs::read_dir(user_images_dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let stem_slug = category_slug(&stem).to_ascii_lowercase();
+        if stem == raw_low || stem_slug == slug {
+            return p.file_name().and_then(|s| s.to_str()).map(String::from);
+        }
+    }
+    None
+}
+
+/// Render a clean, crisp original 120x120 PNG badge icon for any UPnP browse category or A-Z bucket.
+pub fn render_category_icon_png(slug: &str) -> Vec<u8> {
+    let size = 120u32;
+    let mut img = RgbaImage::new(size, size);
+
+    // Deterministic cohesive palette per category family
+    let low = slug.to_ascii_lowercase();
+    let bg = if low.len() <= 5 && low.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Rgba([30, 64, 175, 255]) // A-Z / 0-9 deep cobalt
+    } else if low.contains("radio") || low.contains("tunein") {
+        Rgba([14, 116, 144, 255]) // Radio teal
+    } else if low.contains("dynamic") || low.contains("jukebox") || low.contains("shuffle") {
+        Rgba([109, 40, 217, 255]) // Smart / dynamic violet
+    } else if low.contains("new") || low.contains("recent") || low.contains("top") {
+        Rgba([21, 128, 61, 255]) // Discovery green
+    } else if low.contains("folder") || low.contains("playlist") {
+        Rgba([71, 85, 105, 255]) // Slate
+    } else if low.contains("stream") || low.contains("bits") || low.contains("freq") || low.contains("type") {
+        Rgba([180, 83, 9, 255]) // Technical amber
+    } else {
+        Rgba([29, 78, 216, 255]) // Primary Sonic UPnP blue
+    };
+    let fg = Rgba([248, 250, 252, 255]);
+    let accent = Rgba([191, 219, 254, 255]);
+
+    for y in 0..size {
+        for x in 0..size {
+            let in_pad = x >= 6 && x < size - 6 && y >= 6 && y < size - 6;
+            if in_pad {
+                img.put_pixel(x, y, bg);
+            } else {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            }
+        }
+    }
+
+    // Subtle acoustic ring frame
+    let cx = size as f32 / 2.0;
+    let cy = size as f32 / 2.0;
+    for y in 12..(size - 12) {
+        for x in 12..(size - 12) {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            if (d - 44.0).abs() < 1.8 {
+                img.put_pixel(x, y, accent);
+            }
+        }
+    }
+
+    // Draw bold 1–3 char monogram in center using clean 5x7 bitmap font
+    let label = monograph_for(slug);
+    draw_text_centered(&mut img, &label, fg);
+
+    let mut out = Cursor::new(Vec::new());
+    let _ = img.write_to(&mut out, ImageFormat::Png);
+    out.into_inner()
+}
+
+fn monograph_for(slug: &str) -> String {
+    let low = slug.to_ascii_lowercase();
+    match low.as_str() {
+        "09" => "0-9".to_string(),
+        "albumartist" => "AA".to_string(),
+        "albumartistalbum" => "AA".to_string(),
+        "artist" => "AR".to_string(),
+        "album" => "AL".to_string(),
+        "title" => "TI".to_string(),
+        "genre" => "GN".to_string(),
+        "composer" | "composerwork" => "CP".to_string(),
+        "conductor" => "CD".to_string(),
+        "orchestra" => "OR".to_string(),
+        "soloists" => "SO".to_string(),
+        "chorus" => "CH".to_string(),
+        "period" => "PR".to_string(),
+        "playlists" => "PL".to_string(),
+        "dynamicbrowsing" => "DY".to_string(),
+        "internetradio" | "radiobrowser" | "userradiostations" | "tuneininternetradio" => "FM".to_string(),
+        "foldersfilenamebrowsing" => "FS".to_string(),
+        "streamas" => "ST".to_string(),
+        "newalbums" | "newtracks" => "NW".to_string(),
+        "recentalbums" | "recenttracks" => "RC".to_string(),
+        "topartists" | "topalbums" | "toptracks" => "TP".to_string(),
+        "additional" => "+".to_string(),
+        "bits" => "24".to_string(),
+        "frequency" => "HZ".to_string(),
+        "channels" => "2C".to_string(),
+        "year" => "YR".to_string(),
+        _ => {
+            let up: String = slug
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .take(3)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            if up.is_empty() { "SA".to_string() } else { up }
+        }
+    }
+}
+
+fn draw_text_centered(img: &mut RgbaImage, text: &str, color: Rgba<u8>) {
+    let scale = if text.len() == 1 { 6 } else if text.len() == 2 { 5 } else { 4 };
+    let char_w = 5 * scale;
+    let char_h = 7 * scale;
+    let gap = scale;
+    let total_w = text.len() * char_w + text.len().saturating_sub(1) * gap;
+    let start_x = (img.width() as usize).saturating_sub(total_w) / 2;
+    let start_y = (img.height() as usize).saturating_sub(char_h) / 2;
+
+    for (idx, ch) in text.chars().enumerate() {
+        let rows = glyph_5x7(ch);
+        let ox = start_x + idx * (char_w + gap);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = (ox + rx * scale + sx) as u32;
+                            let py = (start_y + ry * scale + sy) as u32;
+                            if px < img.width() && py < img.height() {
+                                img.put_pixel(px, py, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b10001, 0b01110],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        _ => [0b00000, 0b01110, 0b01110, 0b01110, 0b01110, 0b01110, 0b00000],
+    }
+}

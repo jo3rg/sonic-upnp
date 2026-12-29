@@ -1,0 +1,899 @@
+(() => {
+  "use strict";
+
+  const ALL_FORMATS = [
+    "flac", "dsf", "dff", "mp3", "m4a", "wav", "aiff", "ogg", "opus", "wv", "ape",
+    "wma", "tak", "shn", "ac3", "eac3", "tta", "spx", "w64", "mka", "dts", "mlp"
+  ];
+  const STREAM_MODES = [
+    ["as_is", "as is (direct)"],
+    ["as_is_single", "as is single"],
+    ["wav", "as WAV"],
+    ["lpcm", "as LPCM"],
+    ["mp3", "as MP3"],
+    ["flac", "as FLAC"],
+    ["dop", "as DoP (DSD over PCM)"],
+  ];
+
+  let gConfig = null;
+  let gBrowseNodes = [];
+  let gBrowseOptions = [];
+  let gBrowseMode = "visual";
+  let gFsTarget = "media";
+  let gFsCurrentPath = "/share";
+  let gConfirmAction = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function showBanner(msg, kind = "ok") {
+    const el = $("banner");
+    el.textContent = msg;
+    el.className = "banner " + kind;
+    el.classList.remove("hidden");
+  }
+
+  function clearBanner() {
+    $("banner").classList.add("hidden");
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    let v = bytes;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, opts);
+    if (res.status === 401) {
+      $("pin-gate").classList.remove("hidden");
+      $("pin-login-input").focus();
+      throw new Error("PIN authentication required");
+    }
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_) {}
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  }
+
+  function openConfirm(title, body, onConfirm) {
+    $("confirm-title").textContent = title;
+    $("confirm-body").textContent = body;
+    gConfirmAction = onConfirm;
+    $("confirm-dialog").showModal();
+  }
+
+  // Tabs
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const target = btn.dataset.tab;
+      document.querySelectorAll(".panel").forEach((p) => p.classList.add("hidden"));
+      $("tab-" + target).classList.remove("hidden");
+      if (target === "system") {
+        loadErrors();
+        loadImages();
+      }
+    });
+  });
+
+  // Live Status Polling (never overwrites forms or clears banners)
+  async function refreshStatus() {
+    try {
+      const s = await api("/api/status");
+      $("hdr-name").textContent = s.friendly_name;
+      $("hdr-meta").textContent = `v${s.version} · UPnP :${s.upnp_port} · Web :${s.web_port}`;
+
+      const badge = $("hdr-badge");
+      if (s.scan.scanning) {
+        badge.textContent = `Scanning (${s.scan.files_scanned + s.scan.files_cached}/${s.scan.files_discovered})`;
+        badge.className = "badge badge-busy";
+      } else if (s.scan.last_error) {
+        badge.textContent = "Scan error";
+        badge.className = "badge badge-err";
+      } else {
+        badge.textContent = "Running";
+        badge.className = "badge badge-idle";
+      }
+
+      $("btn-rescan").disabled = s.scan.scanning;
+      $("btn-rescan-full").disabled = s.scan.scanning;
+
+      $("st-tracks").textContent = s.stats.tracks.toLocaleString();
+      $("st-albums").textContent = s.stats.albums.toLocaleString();
+      $("st-artists").textContent = s.stats.album_artists.toLocaleString();
+      $("st-flac").textContent = s.stats.flac_tracks.toLocaleString();
+      $("st-dsd").textContent = s.stats.dsd_tracks.toLocaleString();
+      $("st-art").textContent = s.stats.artwork_count.toLocaleString();
+      $("st-size").textContent = formatBytes(s.stats.total_bytes);
+      $("st-scan-ms").textContent = s.scan.last_scan_duration_ms != null
+        ? `${(s.scan.last_scan_duration_ms / 1000).toFixed(2)}s`
+        : "—";
+
+      $("st-observed").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+      $("st-desc-url").textContent = s.device_description_url;
+      $("st-udn").textContent = s.udn;
+      $("st-update-id").textContent = String(s.stats.system_update_id);
+      $("st-ffmpeg").textContent = s.ffmpeg_detected
+        ? `Available (${s.ffmpeg_detected})`
+        : "Not detected (direct & native DoP streaming active)";
+      $("st-scan-detail").textContent = s.scan.scanning
+        ? `Scanning (${s.scan.mode}): ${s.scan.files_scanned} parsed, ${s.scan.files_cached} cached of ${s.scan.files_discovered}`
+        : s.scan.last_scan_finished_at
+          ? `Idle — last ${s.scan.mode || "incremental"} scan finished at ${new Date(s.scan.last_scan_finished_at).toLocaleString()}`
+          : "Idle";
+      $("st-err-count").textContent = String(s.indexing_error_count);
+      $("st-radio-count").textContent = `${s.radio_browser_count} RadioBrowser, ${s.tunein_count || 0} TuneIn`;
+
+      // Formats table
+      const fmtEntries = Object.entries(s.stats.format_counts || {}).sort((a, b) => b[1] - a[1]);
+      const fmtBody = $("fmt-tbody");
+      fmtBody.innerHTML = "";
+      if (fmtEntries.length === 0) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td colspan="2" class="muted">No tracks indexed yet.</td>`;
+        fmtBody.appendChild(tr);
+      } else {
+        for (const [fmt, cnt] of fmtEntries) {
+          const tr = document.createElement("tr");
+          const td1 = document.createElement("td");
+          td1.textContent = fmt;
+          const td2 = document.createElement("td");
+          td2.className = "num";
+          td2.textContent = cnt.toLocaleString();
+          tr.append(td1, td2);
+          fmtBody.appendChild(tr);
+        }
+      }
+
+      // Control points table
+      const cpBody = $("cp-tbody");
+      cpBody.innerHTML = "";
+      if (!s.control_points || s.control_points.length === 0) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td colspan="4" class="muted">No UPnP control points observed since server start.</td>`;
+        cpBody.appendChild(tr);
+      } else {
+        for (const cp of s.control_points) {
+          const tr = document.createElement("tr");
+          const c1 = document.createElement("td"); c1.className = "mono"; c1.textContent = cp.ip;
+          const c2 = document.createElement("td"); c2.textContent = cp.user_agent;
+          const c3 = document.createElement("td"); c3.className = "num"; c3.textContent = cp.requests.toLocaleString();
+          const c4 = document.createElement("td"); c4.textContent = new Date(cp.last_seen).toLocaleString();
+          tr.append(c1, c2, c3, c4);
+          cpBody.appendChild(tr);
+        }
+      }
+    } catch (_) {
+      $("hdr-badge").textContent = "Disconnected";
+      $("hdr-badge").className = "badge badge-err";
+    }
+  }
+
+  // Config Load & Bind
+  async function loadConfig() {
+    gConfig = await api("/api/config");
+    renderFolders();
+    renderStreamFormats();
+    renderIncludeFormats();
+    renderInstances();
+
+    $("cfg-name").value = gConfig.friendly_name || "";
+    $("cfg-upnp-port").value = gConfig.upnp_port;
+    $("cfg-web-port").value = gConfig.web_port;
+    $("cfg-watch").checked = !!gConfig.watch_folders;
+    $("cfg-interval").value = gConfig.rescan_interval_mins || 0;
+    $("cfg-the").value = gConfig.the_handling;
+    $("cfg-multidisc").value = gConfig.multi_disc_handling;
+    $("cfg-album-folder").value = gConfig.album_defined_by_folder;
+    $("cfg-fill-aa").checked = !!gConfig.fill_missing_album_artist;
+    $("cfg-fill-artist").checked = !!gConfig.fill_missing_artist;
+    $("cfg-combine-artists").checked = !!gConfig.combine_similar_artists;
+    $("cfg-tpe2-orch").checked = !!gConfig.tpe2_as_orchestra;
+    $("cfg-db-fields").value = gConfig.database_fields || "";
+
+    $("cfg-sort-tag").value = gConfig.sort_tag_handling;
+    $("cfg-az").value = gConfig.a_to_z_grouping;
+    $("cfg-track-prefix").checked = !!gConfig.track_num_prefix;
+    $("cfg-va-prefix").checked = !!gConfig.va_artist_prefix;
+    $("cfg-title-artist").checked = !!gConfig.title_with_artist;
+    $("cfg-album-artist").checked = !!gConfig.album_with_artist;
+    $("cfg-md-track-prefix").checked = !!gConfig.multi_disc_track_prefix;
+    $("cfg-all-shuffle").checked = !!gConfig.show_all_and_shuffle;
+    $("cfg-upstream-art").checked = !!gConfig.upstream_artwork;
+    $("cfg-cat-icons").checked = gConfig.enable_category_icons !== false;
+    $("cfg-contrib-main").checked = !!gConfig.contributing_artists_with_main;
+    $("cfg-hide-albums").value = String(gConfig.hide_albums_max_tracks || 0);
+    $("cfg-dyn-count").value = gConfig.dynamic_playlist_count || 200;
+    $("cfg-art-size").value = String(gConfig.main_artwork_size || 0);
+    $("cfg-thumb-size").value = String(gConfig.browse_artwork_size || 0);
+    $("cfg-art-fmt").value = gConfig.artwork_format || "original";
+
+    $("cfg-rg-mode").value = gConfig.replaygain_mode || "off";
+    $("cfg-rg-24bit").checked = !!gConfig.replaygain_24bit;
+    $("cfg-rg-active-db").value = gConfig.replaygain_active_db ?? 0;
+    $("cfg-rg-inactive-db").value = gConfig.replaygain_inactive_db ?? 0;
+    $("cfg-max-bits").value = String(gConfig.max_bits || 0);
+    $("cfg-max-freq").value = String(gConfig.max_frequency || 0);
+    $("cfg-max-ch").value = String(gConfig.max_channels || 0);
+    $("cfg-mp3-br").value = String(gConfig.mp3_bitrate_kbps || 320);
+    $("cfg-ffmpeg-path").value = gConfig.ffmpeg_path || "";
+
+    $("cfg-rb-enable").checked = !!gConfig.enable_radio_browser;
+    $("cfg-rb-country").value = gConfig.radio_browser_country || "";
+    $("cfg-tunein").value = gConfig.tunein_username || "";
+    $("cfg-user-radio").value = gConfig.user_radio_stations || "";
+
+    $("cfg-exclusions").value = gConfig.exclusions || "";
+    $("cfg-renames").value = gConfig.tag_renames || "";
+    $("cfg-cp-overrides").value = gConfig.control_point_overrides || "";
+    $("cfg-cp-allowed").value = gConfig.allowed_control_points || "";
+    $("cfg-cp-blocked").value = gConfig.blocked_control_points || "";
+  }
+
+  function renderFolders() {
+    const draw = (ulId, list) => {
+      const ul = $(ulId);
+      ul.innerHTML = "";
+      if (!list.length) {
+        const li = document.createElement("li");
+        li.className = "muted small";
+        li.textContent = "No folders configured.";
+        ul.appendChild(li);
+        return;
+      }
+      list.forEach((folder, idx) => {
+        const li = document.createElement("li");
+        li.className = "folder-item";
+        const code = document.createElement("code");
+        code.textContent = folder;
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn btn-quiet btn-sm";
+        del.textContent = "Remove";
+        del.addEventListener("click", () => {
+          list.splice(idx, 1);
+          renderFolders();
+        });
+        li.append(code, del);
+        ul.appendChild(li);
+      });
+    };
+    draw("media-folder-list", gConfig.media_folders);
+    draw("playlist-folder-list", gConfig.playlist_folders);
+  }
+
+  function renderStreamFormats() {
+    const tb = $("stream-fmt-tbody");
+    tb.innerHTML = "";
+    gConfig.stream_formats = gConfig.stream_formats || {};
+    for (const ext of ALL_FORMATS) {
+      const tr = document.createElement("tr");
+      const td1 = document.createElement("td");
+      td1.className = "mono";
+      td1.textContent = "." + ext;
+      const td2 = document.createElement("td");
+      const sel = document.createElement("select");
+      sel.dataset.ext = ext;
+      const cur = gConfig.stream_formats[ext] || "as_is";
+      for (const [val, label] of STREAM_MODES) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        opt.selected = val === cur;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener("change", () => {
+        gConfig.stream_formats[ext] = sel.value;
+      });
+      td2.appendChild(sel);
+      tr.append(td1, td2);
+      tb.appendChild(tr);
+    }
+  }
+
+  function renderIncludeFormats() {
+    const wrap = $("include-formats-grid");
+    wrap.innerHTML = "";
+    const curSet = new Set(gConfig.include_formats || ALL_FORMATS);
+    for (const ext of ALL_FORMATS) {
+      const label = document.createElement("label");
+      label.className = "check";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = curSet.has(ext);
+      cb.dataset.includeExt = ext;
+      label.append(cb, document.createTextNode("." + ext));
+      wrap.appendChild(label);
+    }
+  }
+
+  function collectConfigFromForm() {
+    gConfig.friendly_name = $("cfg-name").value.trim() || "Sonic UPnP";
+    gConfig.upnp_port = Number($("cfg-upnp-port").value) || 26126;
+    gConfig.web_port = Number($("cfg-web-port").value) || 45538;
+    gConfig.watch_folders = $("cfg-watch").checked;
+    gConfig.rescan_interval_mins = Math.max(0, Number($("cfg-interval").value) || 0);
+    gConfig.the_handling = $("cfg-the").value;
+    gConfig.multi_disc_handling = $("cfg-multidisc").value;
+    gConfig.album_defined_by_folder = $("cfg-album-folder").value;
+    gConfig.fill_missing_album_artist = $("cfg-fill-aa").checked;
+    gConfig.fill_missing_artist = $("cfg-fill-artist").checked;
+    gConfig.combine_similar_artists = $("cfg-combine-artists").checked;
+    gConfig.tpe2_as_orchestra = $("cfg-tpe2-orch").checked;
+    gConfig.database_fields = $("cfg-db-fields").value;
+    gConfig.include_formats = Array.from(document.querySelectorAll("[data-include-ext]:checked")).map(
+      (el) => el.dataset.includeExt
+    );
+
+    gConfig.sort_tag_handling = $("cfg-sort-tag").value;
+    gConfig.a_to_z_grouping = $("cfg-az").value;
+    gConfig.track_num_prefix = $("cfg-track-prefix").checked;
+    gConfig.va_artist_prefix = $("cfg-va-prefix").checked;
+    gConfig.title_with_artist = $("cfg-title-artist").checked;
+    gConfig.album_with_artist = $("cfg-album-artist").checked;
+    gConfig.multi_disc_track_prefix = $("cfg-md-track-prefix").checked;
+    gConfig.show_all_and_shuffle = $("cfg-all-shuffle").checked;
+    gConfig.upstream_artwork = $("cfg-upstream-art").checked;
+    gConfig.enable_category_icons = $("cfg-cat-icons").checked;
+    gConfig.contributing_artists_with_main = $("cfg-contrib-main").checked;
+    gConfig.hide_albums_max_tracks = Number($("cfg-hide-albums").value) || 0;
+    gConfig.dynamic_playlist_count = Math.max(10, Number($("cfg-dyn-count").value) || 200);
+    gConfig.main_artwork_size = Number($("cfg-art-size").value) || 0;
+    gConfig.browse_artwork_size = Number($("cfg-thumb-size").value) || 0;
+    gConfig.artwork_format = $("cfg-art-fmt").value;
+
+    gConfig.replaygain_mode = $("cfg-rg-mode").value;
+    gConfig.replaygain_24bit = $("cfg-rg-24bit").checked;
+    gConfig.replaygain_active_db = Number($("cfg-rg-active-db").value) || 0;
+    gConfig.replaygain_inactive_db = Number($("cfg-rg-inactive-db").value) || 0;
+    gConfig.max_bits = Number($("cfg-max-bits").value) || 0;
+    gConfig.max_frequency = Number($("cfg-max-freq").value) || 0;
+    gConfig.max_channels = Number($("cfg-max-ch").value) || 0;
+    gConfig.mp3_bitrate_kbps = Number($("cfg-mp3-br").value) || 320;
+    gConfig.ffmpeg_path = $("cfg-ffmpeg-path").value.trim();
+
+    gConfig.enable_radio_browser = $("cfg-rb-enable").checked;
+    gConfig.radio_browser_country = $("cfg-rb-country").value.trim().toUpperCase();
+    gConfig.tunein_username = $("cfg-tunein").value.trim();
+    gConfig.user_radio_stations = $("cfg-user-radio").value;
+
+    gConfig.exclusions = $("cfg-exclusions").value;
+    gConfig.tag_renames = $("cfg-renames").value;
+    gConfig.control_point_overrides = $("cfg-cp-overrides").value;
+    gConfig.allowed_control_points = $("cfg-cp-allowed").value;
+    gConfig.blocked_control_points = $("cfg-cp-blocked").value;
+  }
+
+  document.querySelectorAll(".js-save-config").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        collectConfigFromForm();
+        const res = await api("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(gConfig),
+        });
+        showBanner(
+          res.rescan_triggered
+            ? "Configuration saved. Incremental library rescan started."
+            : "Configuration saved.",
+          "ok"
+        );
+        refreshStatus();
+      } catch (e) {
+        showBanner(e.message, "err");
+      }
+    });
+  });
+
+  // Browse Tree Editor
+  async function loadBrowseTree() {
+    const data = await api("/api/browsetree");
+    gBrowseNodes = data.nodes || [];
+    gBrowseOptions = data.options || [];
+    $("bt-raw-text").value = data.raw || "";
+    renderBrowseTree();
+  }
+
+  function renderBrowseTree() {
+    const wrap = $("bt-visual-wrap");
+    wrap.innerHTML = "";
+    wrap.appendChild(buildTreeUl(gBrowseNodes));
+  }
+
+  function buildTreeUl(list) {
+    const ul = document.createElement("ul");
+    list.forEach((node, idx) => {
+      const li = document.createElement("li");
+      const row = document.createElement("div");
+      row.className = "tree-row";
+
+      const sel = document.createElement("select");
+      const opts = gBrowseOptions.includes(node.name) ? gBrowseOptions : [node.name, ...gBrowseOptions];
+      for (const optName of opts) {
+        const o = document.createElement("option");
+        o.value = optName;
+        o.textContent = optName;
+        o.selected = optName === node.name;
+        sel.appendChild(o);
+      }
+      sel.addEventListener("change", () => { node.name = sel.value; });
+
+      const azLabel = document.createElement("label");
+      const azCb = document.createElement("input");
+      azCb.type = "checkbox";
+      azCb.checked = !!node.a_to_z;
+      azCb.addEventListener("change", () => { node.a_to_z = azCb.checked; });
+      azLabel.append(azCb, document.createTextNode("A–Z"));
+
+      const tlLabel = document.createElement("label");
+      const tlCb = document.createElement("input");
+      tlCb.type = "checkbox";
+      tlCb.checked = !!node.track_listing;
+      tlCb.addEventListener("change", () => { node.track_listing = tlCb.checked; });
+      tlLabel.append(tlCb, document.createTextNode("Track list"));
+
+      const mkBtn = (label, fn) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn btn-quiet btn-sm";
+        b.textContent = label;
+        b.addEventListener("click", fn);
+        return b;
+      };
+
+      const upBtn = mkBtn("Up", () => {
+        if (idx > 0) {
+          [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
+          renderBrowseTree();
+        }
+      });
+      const downBtn = mkBtn("Down", () => {
+        if (idx + 1 < list.length) {
+          [list[idx + 1], list[idx]] = [list[idx], list[idx + 1]];
+          renderBrowseTree();
+        }
+      });
+      const addChildBtn = mkBtn("+ Child", () => {
+        node.children = node.children || [];
+        node.children.push({ name: "Album", a_to_z: false, track_listing: true, children: [] });
+        renderBrowseTree();
+      });
+      const delBtn = mkBtn("Remove", () => {
+        list.splice(idx, 1);
+        renderBrowseTree();
+      });
+
+      row.append(sel, azLabel, tlLabel, upBtn, downBtn, addChildBtn, delBtn);
+      li.appendChild(row);
+      if (node.children && node.children.length > 0) {
+        li.appendChild(buildTreeUl(node.children));
+      }
+      ul.appendChild(li);
+    });
+    return ul;
+  }
+
+  $("bt-mode-visual").addEventListener("click", () => {
+    gBrowseMode = "visual";
+    $("bt-mode-visual").classList.add("active-toggle");
+    $("bt-mode-raw").classList.remove("active-toggle");
+    $("bt-visual-wrap").classList.remove("hidden");
+    $("bt-raw-wrap").classList.add("hidden");
+  });
+
+  $("bt-mode-raw").addEventListener("click", () => {
+    gBrowseMode = "raw";
+    $("bt-mode-raw").classList.add("active-toggle");
+    $("bt-mode-visual").classList.remove("active-toggle");
+    $("bt-visual-wrap").classList.add("hidden");
+    $("bt-raw-wrap").classList.remove("hidden");
+  });
+
+  $("bt-add-root").addEventListener("click", () => {
+    gBrowseNodes.push({ name: "Album Artist", a_to_z: true, track_listing: false, children: [] });
+    renderBrowseTree();
+  });
+
+  $("bt-save").addEventListener("click", async () => {
+    try {
+      const payload = gBrowseMode === "visual"
+        ? { nodes: gBrowseNodes }
+        : { raw: $("bt-raw-text").value };
+      const data = await api("/api/browsetree", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      gBrowseNodes = data.nodes || [];
+      $("bt-raw-text").value = data.raw || "";
+      renderBrowseTree();
+      showBanner("Browse tree saved. Control points will see the updated layout immediately.", "ok");
+    } catch (e) {
+      showBanner(e.message, "err");
+    }
+  });
+
+  $("bt-reset").addEventListener("click", () => {
+    openConfirm(
+      "Reset browse tree to defaults?",
+      "This replaces your custom UPnP browse tree with the default Sonic UPnP hierarchy.",
+      async () => {
+        const data = await api("/api/browsetree/defaults", { method: "POST" });
+        gBrowseNodes = data.nodes || [];
+        $("bt-raw-text").value = data.raw || "";
+        renderBrowseTree();
+        showBanner("Browse tree restored to defaults.", "ok");
+      }
+    );
+  });
+
+  // Folder Picker Dialog
+  async function openFsBrowser(target) {
+    gFsTarget = target;
+    $("fs-dialog-title").textContent = target === "media" ? "Select music folder" : "Select playlist folder";
+    $("fs-dialog").showModal();
+    await loadFsDir(gFsCurrentPath);
+  }
+
+  async function loadFsDir(path) {
+    $("fs-error").textContent = "";
+    try {
+      const data = await api("/api/fs/list?path=" + encodeURIComponent(path));
+      gFsCurrentPath = data.path;
+      $("fs-cur-path").textContent = data.path;
+      $("fs-file-count").textContent = `${data.dirs.length} folders, ${data.file_count || 0} files`;
+      $("fs-up").disabled = !data.parent;
+      $("fs-up").onclick = () => data.parent && loadFsDir(data.parent);
+
+      const ul = $("fs-dir-list");
+      ul.innerHTML = "";
+      if (!data.dirs.length) {
+        const li = document.createElement("li");
+        li.style.padding = "10px";
+        li.className = "muted small";
+        li.textContent = "No subfolders in this directory.";
+        ul.appendChild(li);
+      } else {
+        for (const d of data.dirs) {
+          const li = document.createElement("li");
+          const b = document.createElement("button");
+          b.type = "button";
+          b.textContent = d.name + "/";
+          b.addEventListener("click", () => loadFsDir(d.path));
+          li.appendChild(b);
+          ul.appendChild(li);
+        }
+      }
+    } catch (e) {
+      $("fs-error").textContent = e.message;
+    }
+  }
+
+  $("btn-browse-media").addEventListener("click", () => openFsBrowser("media"));
+  $("btn-browse-playlist").addEventListener("click", () => openFsBrowser("playlist"));
+  $("fs-close").addEventListener("click", () => $("fs-dialog").close());
+  $("fs-cancel").addEventListener("click", () => $("fs-dialog").close());
+  $("fs-select").addEventListener("click", () => {
+    const list = gFsTarget === "media" ? gConfig.media_folders : gConfig.playlist_folders;
+    if (!list.includes(gFsCurrentPath)) {
+      list.push(gFsCurrentPath);
+      renderFolders();
+    }
+    $("fs-dialog").close();
+  });
+
+  $("btn-add-media-manual").addEventListener("click", () => {
+    const v = $("media-folder-manual").value.trim();
+    if (v && !gConfig.media_folders.includes(v)) {
+      gConfig.media_folders.push(v);
+      $("media-folder-manual").value = "";
+      renderFolders();
+    }
+  });
+  $("btn-add-playlist-manual").addEventListener("click", () => {
+    const v = $("playlist-folder-manual").value.trim();
+    if (v && !gConfig.playlist_folders.includes(v)) {
+      gConfig.playlist_folders.push(v);
+      $("playlist-folder-manual").value = "";
+      renderFolders();
+    }
+  });
+
+  // Topbar Scan Actions
+  $("btn-rescan").addEventListener("click", async () => {
+    clearBanner();
+    try {
+      await api("/api/rescan", { method: "POST" });
+      showBanner("Incremental rescan requested. Unchanged files will be served from cache.", "ok");
+      refreshStatus();
+    } catch (e) {
+      showBanner(e.message, "err");
+    }
+  });
+
+  $("btn-rescan-full").addEventListener("click", () => {
+    openConfirm(
+      "Run full library rescan?",
+      "Every audio file in your watched folders will be re-parsed from disk, bypassing the tag cache.",
+      async () => {
+        await api("/api/rescan-full", { method: "POST" });
+        showBanner("Full library rescan requested.", "ok");
+        refreshStatus();
+      }
+    );
+  });
+
+  $("btn-clear-cp").addEventListener("click", () => {
+    openConfirm(
+      "Clear recent control points?",
+      "This clears the recorded list of recent UPnP control points in memory.",
+      async () => {
+        await api("/api/control-points/clear", { method: "POST" });
+        showBanner("Recent control points list cleared.", "ok");
+        refreshStatus();
+      }
+    );
+  });
+
+  $("btn-reset-overrides").addEventListener("click", async () => {
+    const data = await api("/api/overrides/defaults", { method: "POST" });
+    $("cfg-cp-overrides").value = data.overrides || "";
+    showBanner("Control point overrides reset to defaults.", "ok");
+  });
+
+  $("btn-refresh-radio").addEventListener("click", async () => {
+    try {
+      const data = await api("/api/radio/refresh", { method: "POST" });
+      showBanner(`Loaded ${data.stations} RadioBrowser stations.`, "ok");
+      refreshStatus();
+    } catch (e) {
+      showBanner(e.message, "err");
+    }
+  });
+
+  // System: Errors, Images, Instances, Backup, PIN
+  async function loadErrors() {
+    try {
+      const data = await api("/api/errors");
+      $("errors-pre").textContent = (data.errors && data.errors.length)
+        ? data.errors.join("\n")
+        : "No indexing errors recorded.";
+    } catch (_) {}
+  }
+
+  $("btn-clear-errors").addEventListener("click", async () => {
+    await api("/api/errors", { method: "DELETE" });
+    loadErrors();
+    refreshStatus();
+  });
+
+  async function loadImages() {
+    try {
+      const data = await api("/api/images");
+      const grid = $("user-images-grid");
+      grid.innerHTML = "";
+      for (const name of data.images || []) {
+        const card = document.createElement("div");
+        card.className = "img-card";
+        const img = document.createElement("img");
+        img.src = "/api/images/" + encodeURIComponent(name);
+        img.alt = name;
+        const cap = document.createElement("span");
+        cap.className = "small mono";
+        cap.textContent = name;
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn btn-quiet btn-sm";
+        del.textContent = "Delete";
+        del.addEventListener("click", async () => {
+          await api("/api/images/" + encodeURIComponent(name), { method: "DELETE" });
+          loadImages();
+        });
+        card.append(img, cap, del);
+        grid.appendChild(card);
+      }
+    } catch (_) {}
+  }
+
+  $("image-upload-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = $("image-upload-input").files[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      await api("/api/images", { method: "POST", body: fd });
+      $("image-upload-input").value = "";
+      loadImages();
+      showBanner(`Uploaded ${file.name}.`, "ok");
+    } catch (err) {
+      showBanner(err.message, "err");
+    }
+  });
+
+  let gEditingInstId = null;
+
+  function openInstanceEditor(inst) {
+    gEditingInstId = inst.id;
+    $("inst-edit-name").value = inst.name || "";
+    $("inst-edit-port").value = inst.upnp_port || 26127;
+    $("inst-edit-enabled").checked = inst.enabled !== false;
+    $("inst-edit-folders").value = (inst.media_folders || []).join("\n");
+    $("inst-edit-exclusions").value = inst.exclusions || "";
+    $("inst-edit-tree").value = inst.browse_tree || "";
+    $("inst-dialog").showModal();
+  }
+
+  $("inst-close").addEventListener("click", () => $("inst-dialog").close());
+  $("inst-cancel").addEventListener("click", () => $("inst-dialog").close());
+  $("inst-save").addEventListener("click", async () => {
+    if (gEditingInstId == null) return;
+    const folders = $("inst-edit-folders").value.split("\n").map((s) => s.trim()).filter(Boolean);
+    const res = await api("/api/instances/" + gEditingInstId, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: $("inst-edit-name").value.trim(),
+        upnp_port: Number($("inst-edit-port").value) || 26127,
+        enabled: $("inst-edit-enabled").checked,
+        media_folders: folders,
+        exclusions: $("inst-edit-exclusions").value,
+        browse_tree: $("inst-edit-tree").value,
+      }),
+    });
+    gConfig.sub_instances = res.instances || [];
+    renderInstances();
+    $("inst-dialog").close();
+    showBanner("Instance updated. Restart Sonic UPnP to apply port/folder changes.", "ok");
+  });
+
+  function renderInstances() {
+    const wrap = $("instances-list");
+    wrap.innerHTML = "";
+    const list = (gConfig && gConfig.sub_instances) || [];
+    if (!list.length) {
+      const p = document.createElement("p");
+      p.className = "muted small";
+      p.textContent = "Only the primary Sonic UPnP instance is configured.";
+      wrap.appendChild(p);
+      return;
+    }
+    for (const inst of list) {
+      const div = document.createElement("div");
+      div.className = "folder-item";
+      const txt = document.createElement("span");
+      txt.innerHTML = `<strong></strong> <code class="inline"></code>`;
+      txt.querySelector("strong").textContent = inst.name + (inst.enabled === false ? " (disabled)" : "");
+      txt.querySelector("code").textContent = `UPnP :${inst.upnp_port}`;
+      const btns = document.createElement("span");
+      btns.className = "btn-group";
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "btn btn-secondary btn-sm";
+      edit.textContent = "Edit";
+      edit.addEventListener("click", () => openInstanceEditor(inst));
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-quiet btn-sm";
+      del.textContent = "Remove";
+      del.addEventListener("click", async () => {
+        const res = await api("/api/instances/" + inst.id, { method: "DELETE" });
+        gConfig.sub_instances = res.instances || [];
+        renderInstances();
+      });
+      btns.append(edit, del);
+      div.append(txt, btns);
+      wrap.appendChild(div);
+    }
+  }
+
+  $("btn-add-instance").addEventListener("click", async () => {
+    const name = $("new-inst-name").value.trim();
+    const port = Number($("new-inst-port").value) || undefined;
+    if (!name) return;
+    const res = await api("/api/instances", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, upnp_port: port }),
+    });
+    gConfig.sub_instances = res.instances || [];
+    $("new-inst-name").value = "";
+    $("new-inst-port").value = "";
+    renderInstances();
+    showBanner(`Added instance "${name}". Restart Sonic UPnP to bind its UPnP port.`, "ok");
+  });
+
+  $("backup-import-input").addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      await api("/api/backup/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: text,
+      });
+      await loadConfig();
+      await loadBrowseTree();
+      showBanner("Backup restored and incremental rescan started.", "ok");
+    } catch (err) {
+      showBanner("Restore failed: " + err.message, "err");
+    } finally {
+      e.target.value = "";
+    }
+  });
+
+  $("pin-set-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/auth/pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          current_pin: $("pin-cur").value,
+          new_pin: $("pin-new").value,
+        }),
+      });
+      $("pin-cur").value = "";
+      $("pin-new").value = "";
+      showBanner(res.pin_enabled ? "PIN code updated." : "PIN protection disabled.", "ok");
+    } catch (err) {
+      showBanner(err.message, "err");
+    }
+  });
+
+  $("pin-login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("pin-login-error").textContent = "";
+    try {
+      await api("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: $("pin-login-input").value }),
+      });
+      $("pin-login-input").value = "";
+      $("pin-gate").classList.add("hidden");
+      await boot();
+    } catch (err) {
+      $("pin-login-error").textContent = err.message;
+    }
+  });
+
+  // Confirmation dialog handlers
+  $("confirm-cancel").addEventListener("click", () => {
+    gConfirmAction = null;
+    $("confirm-dialog").close();
+  });
+  $("confirm-ok").addEventListener("click", async () => {
+    const fn = gConfirmAction;
+    gConfirmAction = null;
+    $("confirm-dialog").close();
+    if (fn) {
+      try { await fn(); } catch (e) { showBanner(e.message, "err"); }
+    }
+  });
+
+  async function boot() {
+    const auth = await fetch("/api/auth/status").then((r) => r.json());
+    if (auth.pin_enabled && !auth.authenticated) {
+      $("pin-gate").classList.remove("hidden");
+      $("pin-login-input").focus();
+      return;
+    }
+    await Promise.all([loadConfig(), loadBrowseTree(), refreshStatus()]);
+    setInterval(refreshStatus, 4000);
+  }
+
+  boot();
+})();
