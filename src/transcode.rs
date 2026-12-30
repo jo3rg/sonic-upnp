@@ -214,6 +214,8 @@ pub struct TranscodePlan {
     pub downmix_to: Option<u16>,
     pub resample_to: Option<u32>,
     pub pcm_bits: u16,
+    /// Skip into the track; players seek in transcodes this way.
+    pub start_secs: u32,
 }
 
 pub fn plan_transcode(track: &Track, cfg: &AppConfig, cp: &ControlPointPolicy) -> TranscodePlan {
@@ -255,6 +257,7 @@ pub fn plan_transcode(track: &Track, cfg: &AppConfig, cp: &ControlPointPolicy) -
         downmix_to: downmix.then_some(if max_ch > 0 { max_ch } else { 2 }),
         resample_to: (max_freq > 0 && track.sample_rate > max_freq).then_some(max_freq),
         pcm_bits: if pcm_bits >= 24 { 24 } else { 16 },
+        start_secs: 0,
     }
 }
 
@@ -310,8 +313,11 @@ pub fn spawn_ffmpeg_transcode(
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.arg("-hide_banner")
         .arg("-loglevel")
-        .arg("error")
-        .arg("-i")
+        .arg("error");
+    if plan.start_secs > 0 {
+        cmd.arg("-ss").arg(plan.start_secs.to_string());
+    }
+    cmd.arg("-i")
         .arg(&track.path)
         .arg("-vn");
 
@@ -334,7 +340,7 @@ pub fn spawn_ffmpeg_transcode(
             cmd.args(["-c:a", "pcm_s16be", "-f", "s16be", "pipe:1"]);
         }
         EffectiveStream::Mp3 => {
-            let br = format!("{}k", cfg.mp3_bitrate_kbps.clamp(96, 320));
+            let br = format!("{}k", cfg.mp3_bitrate_kbps.clamp(32, 320));
             cmd.args(["-c:a", "libmp3lame", "-b:a", &br, "-f", "mp3", "pipe:1"]);
         }
         EffectiveStream::Flac => {

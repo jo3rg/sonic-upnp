@@ -1491,7 +1491,7 @@ fn evaluate_smart_folders_root(
         .map(|(i, rule)| {
             let mut art = None;
             let mut cnt = 0usize;
-            for t in &index.tracks {
+            for t in index.tracks.iter() {
                 let (pc, lp) = counters
                     .get(t.id)
                     .map(|(c, ts)| (c.max(t.play_count), Some(ts.max(t.last_played.unwrap_or(0)))))
@@ -1994,7 +1994,7 @@ fn evaluate_folder(
     let mut subdirs: BTreeMap<String, (String, usize, Option<String>)> = BTreeMap::new();
     let mut direct_tracks: Vec<&Track> = Vec::new();
 
-    for t in &index.tracks {
+    for t in index.tracks.iter() {
         if t.folder == dir {
             direct_tracks.push(t);
         } else if let Some(rest) = t.folder.strip_prefix(&prefix) {
@@ -2660,7 +2660,7 @@ fn search_album_containers(
         (String, String),
         (usize, Option<i32>, Option<String>, u16, u32, &'static str, Vec<&Track>),
     > = HashMap::new();
-    for t in &index.tracks {
+    for t in index.tracks.iter() {
         let e = map
             .entry((t.album_artist.clone(), t.album.clone()))
             .or_insert_with(|| {
@@ -2754,7 +2754,7 @@ fn search_artist_containers(
     cfg: &AppConfig,
 ) -> Vec<BrowseEntry> {
     let mut map: HashMap<String, (usize, Option<String>)> = HashMap::new();
-    for t in &index.tracks {
+    for t in index.tracks.iter() {
         let mut names: Vec<&str> = Vec::new();
         if !t.album_artists.is_empty() {
             names.extend(t.album_artists.iter().map(String::as_str));
@@ -2811,7 +2811,7 @@ fn search_composer_containers(
     cfg: &AppConfig,
 ) -> Vec<BrowseEntry> {
     let mut map: HashMap<String, (usize, Option<String>)> = HashMap::new();
-    for t in &index.tracks {
+    for t in index.tracks.iter() {
         let vals: Vec<&str> = if !t.composers.is_empty() {
             t.composers.iter().map(String::as_str).collect()
         } else if !t.composer.is_empty() {
@@ -2857,7 +2857,7 @@ fn search_genre_containers(
     cfg: &AppConfig,
 ) -> Vec<BrowseEntry> {
     let mut map: HashMap<String, (usize, Option<String>)> = HashMap::new();
-    for t in &index.tracks {
+    for t in index.tracks.iter() {
         let vals: Vec<&str> = if !t.genres.is_empty() {
             t.genres.iter().map(String::as_str).collect()
         } else if !t.genre.is_empty() {

@@ -106,6 +106,12 @@ fn benchmark_50k_tracks_browse_and_search_latency() {
         aa_res.total_matches,
         hits.len()
     );
+    let t4 = Instant::now();
+    let albums = idx.catalog().albums.len();
+    let first_ms = t4.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("Subsonic catalog: first request {first_ms:.1}ms ({albums} albums)");
+    assert_eq!(albums, idx.stats.albums);
+
     assert_eq!(idx.stats.tracks, 50_000);
     assert!(!hits.is_empty());
 }

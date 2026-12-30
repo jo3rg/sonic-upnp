@@ -232,7 +232,9 @@ input:focus, select:focus, textarea:focus, button:focus-visible {
 .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .row-end { display: flex; justify-content: flex-end; gap: 8px; }
 .inline-add { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.inline-add input { flex: 1 1 100px; min-width: 0; }
+.inline-add > input { flex: 1 1 100px; min-width: 0; }
+.inline-add .field { flex: 1 1 200px; }
+.inline-add .field ~ .btn { align-self: flex-end; }
 .form-stack > p { margin: 0; }
 
 .code-area {

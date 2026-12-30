@@ -575,6 +575,31 @@
 
       <!-- INTEGRATIONS -->
       <section id="tab-integrations" class="panel hidden">
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2>Music apps</h2>
+              <p class="muted small">Play this library in apps that support Subsonic or OpenSubsonic servers, such as Symfonium, Feishin, Amperfy or Substreamer.</p>
+            </div>
+            <span id="app-state" class="muted small" role="status"></span>
+          </div>
+          <div id="app-login" class="form-stack hidden">
+            <div class="grid-2">
+              <label class="field"><span>Server address</span><input id="app-url" type="text" readonly></label>
+              <label class="field"><span>Username</span><input id="app-user" type="text" readonly></label>
+            </div>
+            <div class="inline-add">
+              <label class="field"><span>Password</span><input id="app-password" class="mono" type="password" autocomplete="off" readonly></label>
+              <button id="app-show" type="button" class="btn btn-secondary" aria-controls="app-password">Show password</button>
+            </div>
+            <p class="muted small">This password works only for music apps, not for these settings. The connection is not encrypted, so away from home connect through a VPN.</p>
+          </div>
+          <div class="row-end">
+            <button id="app-new" type="button" class="btn btn-quiet hidden">Create new password</button>
+            <button id="app-toggle" type="button" class="btn btn-primary" disabled>Turn on</button>
+          </div>
+        </div>
+
         <div class="two-col">
           <div class="block">
             <div class="block-head"><h2>ListenBrainz</h2><span id="lb-state" class="muted small"></span></div>

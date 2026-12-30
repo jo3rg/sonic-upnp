@@ -2,14 +2,16 @@ use crate::browse::{parse_browse_tree, serialize_browse_tree};
 use crate::config::{AppConfig, ConfigPaths, DEFAULT_BROWSE_TREE_TEXT};
 use crate::integrations::Shared;
 use crate::index::{LibraryIndex, LivePlayCounters};
-use crate::model::{BrowseTreeNode, ControlPointRecord, ScanStatus};
+use crate::model::{BrowseTreeNode, ControlPointRecord, Playlist, ScanStatus, Track};
+use crate::playlists::{ManagedPlaylist, merge_managed};
 use crate::radio::{RadioStation, fetch_radio_browser_top, fetch_tunein_presets};
-use crate::scanner;
+use crate::scanner::{self, DirtyFolder};
 use crate::store::LibraryStore;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use chrono::Utc;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -22,6 +24,15 @@ pub struct GenaSubscriber {
     pub callback_url: String,
     pub seq: u32,
     pub expires_at: i64,
+}
+
+/// What the published playlists are made of. Its lock serialises index updates, so a finishing scan
+/// and a playlist edit cannot overwrite each other.
+#[derive(Default)]
+struct PlaylistSources {
+    /// Known after the first scan in this process.
+    files: Option<Vec<PathBuf>>,
+    scanned: Vec<Playlist>,
 }
 
 pub struct AppState {
@@ -40,6 +51,9 @@ pub struct AppState {
     pub gena_subscribers: RwLock<HashMap<String, GenaSubscriber>>,
     pub watch_reload_tx: tokio::sync::watch::Sender<u64>,
     pub scan_lock: tokio::sync::Mutex<()>,
+    playlists: Mutex<PlaylistSources>,
+    /// Limits how many covers are decoded and resized at the same time.
+    pub artwork_slots: tokio::sync::Semaphore,
     pub started_at: String,
     /// Playback tracking and integrations, common to all instances in this process.
     pub shared: Arc<Shared>,
@@ -64,7 +78,9 @@ impl AppState {
         let playlists = store.load_playlists().unwrap_or_default();
         let update_id = store.get_system_update_id().unwrap_or(1);
         let art_count = store.count_artwork_files();
-        let idx = LibraryIndex::build(tracks, playlists, update_id, art_count);
+        let idx = LibraryIndex::build(tracks, Vec::new(), update_id, art_count);
+        let merged = merge_managed(&paths.playlists_dir, &playlists, &idx);
+        let idx = idx.with_playlists(merged, update_id);
 
         let lan_ip = detect_lan_ip();
         info!(
@@ -88,6 +104,11 @@ impl AppState {
             gena_subscribers: RwLock::new(HashMap::new()),
             watch_reload_tx: tokio::sync::watch::channel(0u64).0,
             scan_lock: tokio::sync::Mutex::new(()),
+            artwork_slots: tokio::sync::Semaphore::new(2),
+            playlists: Mutex::new(PlaylistSources {
+                files: None,
+                scanned: playlists,
+            }),
             started_at: Utc::now().to_rfc3339(),
             shared,
             lan_ip,
@@ -109,18 +130,22 @@ impl AppState {
 
         match res {
             Ok(out) => {
+                let mut sources = self.playlists.lock().unwrap();
                 let next_id = self
                     .store
                     .save_scan_snapshot(&out.tracks, &out.playlists)
                     .unwrap_or_else(|_| self.play_counters.system_update_id().wrapping_add(1));
-                self.play_counters.set_system_update_id(next_id);
-                let art_count = self.store.count_artwork_files();
-                let new_idx = LibraryIndex::build(out.tracks, out.playlists, next_id, art_count);
+                *sources = PlaylistSources {
+                    files: Some(out.playlist_files),
+                    scanned: out.playlists,
+                };
+                let track_count = out.tracks.len();
+                self.publish_tracks(out.tracks, &sources, next_id);
                 info!(
                     "Scan ({}) complete in {} ms: {} tracks ({} scanned, {} cached, {} errors)",
                     if full_rescan { "full" } else { "incremental" },
                     out.duration_ms,
-                    new_idx.stats.tracks,
+                    track_count,
                     out.scanned_count,
                     out.cached_count,
                     out.errors.len()
@@ -129,33 +154,175 @@ impl AppState {
                     "scan.completed",
                     serde_json::json!({
                         "mode": if full_rescan { "full" } else { "incremental" },
-                        "tracks": new_idx.stats.tracks,
-                        "albums": new_idx.stats.albums,
+                        "tracks": track_count,
+                        "albums": self.index.load().stats.albums,
                         "scanned": out.scanned_count,
                         "cached": out.cached_count,
                         "errors": out.errors.len(),
                         "duration_ms": out.duration_ms,
                     }),
                 );
-                self.index.store(Arc::new(new_idx));
                 *self.indexing_errors.write().unwrap() = out.errors;
-                // Push GENA SystemUpdateID NOTIFY to active UPnP subscribers
-                let st = self.clone();
-                tokio::spawn(async move {
-                    st.notify_gena_subscribers(next_id).await;
-                });
                 Ok(())
             }
             Err(e) => {
-                error!("Scan failed: {e:#}");
-                self.shared
-                    .emit("scan.failed", serde_json::json!({ "error": e.to_string() }));
-                let mut st = self.scan_status.lock().unwrap();
-                st.scanning = false;
-                st.last_error = Some(e.to_string());
+                self.scan_failed(&e);
                 Err(e)
             }
         }
+    }
+
+    fn scan_failed(&self, e: &anyhow::Error) {
+        error!("Scan failed: {e:#}");
+        self.shared
+            .emit("scan.failed", serde_json::json!({ "error": e.to_string() }));
+        let mut st = self.scan_status.lock().unwrap();
+        st.scanning = false;
+        st.last_error = Some(e.to_string());
+    }
+
+    /// Pick up changes in single folders. Waits for a running scan instead of dropping the change.
+    pub async fn rescan_folders(self: &Arc<Self>, mut dirty: Vec<DirtyFolder>) -> Result<()> {
+        let guard = self.scan_lock.lock().await;
+        let files = self.playlists.lock().unwrap().files.clone();
+        let Some(files) = files else {
+            drop(guard);
+            return self.trigger_scan(false).await;
+        };
+        let index = self.index.load_full();
+        dirty.retain(|d| {
+            d.path.exists()
+                || index.tracks.iter().any(|t| Path::new(&t.path).starts_with(&d.path))
+                || files.iter().any(|f| f.starts_with(&d.path))
+        });
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let cfg = self.config.read().unwrap().clone();
+        let store = self.store.clone();
+        let status = self.scan_status.clone();
+        let old_errors = self.indexing_errors.read().unwrap().clone();
+        let folders = dirty.len();
+        let out = tokio::task::spawn_blocking(move || {
+            scanner::run_folder_scan(
+                &cfg, &store, &status, &index.tracks, &files, &old_errors, &dirty,
+            )
+        })
+        .await?;
+        let mut sources = self.playlists.lock().unwrap();
+        *self.indexing_errors.write().unwrap() = out.errors;
+        sources.files = Some(out.playlist_files);
+        if out.changed.is_empty() && out.removed.is_empty() && out.playlists == sources.scanned {
+            return Ok(());
+        }
+        let changed: Vec<_> =
+            out.tracks.iter().filter(|t| out.changed.contains(&t.path)).collect();
+        let next_id = match self.store.save_changes(&changed, &out.removed, &out.playlists) {
+            Ok(id) => id,
+            Err(e) => {
+                self.scan_failed(&e);
+                return Err(e);
+            }
+        };
+        sources.scanned = out.playlists;
+        let track_count = out.tracks.len();
+        self.publish_tracks(out.tracks, &sources, next_id);
+        info!(
+            "Rescanned {folders} folder(s) in {} ms: {} files read, {} removed, {track_count} tracks",
+            out.duration_ms,
+            out.scanned_count,
+            out.removed.len(),
+        );
+        self.shared.emit(
+            "scan.completed",
+            serde_json::json!({
+                "mode": "folder",
+                "tracks": track_count,
+                "albums": self.index.load().stats.albums,
+                "scanned": out.scanned_count,
+                "removed": out.removed.len(),
+                "errors": self.indexing_errors.read().unwrap().len(),
+                "duration_ms": out.duration_ms,
+            }),
+        );
+        Ok(())
+    }
+
+    fn publish_tracks(
+        self: &Arc<Self>,
+        tracks: Vec<Track>,
+        sources: &PlaylistSources,
+        update_id: u32,
+    ) {
+        let art_count = self.store.count_artwork_files();
+        let index = LibraryIndex::build(tracks, Vec::new(), update_id, art_count);
+        self.publish(&index, sources, update_id);
+    }
+
+    /// Swap in `index` with current playlists and tell UPnP subscribers about it.
+    fn publish(self: &Arc<Self>, index: &LibraryIndex, sources: &PlaylistSources, update_id: u32) {
+        let playlists = merge_managed(&self.paths.playlists_dir, &sources.scanned, index);
+        self.index.store(Arc::new(index.with_playlists(playlists, update_id)));
+        self.play_counters.set_system_update_id(update_id);
+        let st = self.clone();
+        tokio::spawn(async move {
+            st.notify_gena_subscribers(update_id).await;
+        });
+    }
+
+    /// Playlists created by apps can be changed; files on the music share are read-only.
+    pub fn is_managed_playlist(&self, playlist: &Playlist) -> bool {
+        Path::new(&playlist.path).parent() == Some(&self.paths.playlists_dir)
+    }
+
+    pub fn create_playlist(
+        self: &Arc<Self>,
+        name: &str,
+        change: impl FnOnce(&mut ManagedPlaylist, &LibraryIndex),
+    ) -> Result<String> {
+        let mut playlist = ManagedPlaylist::new(&self.paths.playlists_dir, name);
+        self.change_playlists(|index| {
+            change(&mut playlist, index);
+            playlist.write()
+        })?;
+        Ok(playlist.path())
+    }
+
+    pub fn edit_playlist(
+        self: &Arc<Self>,
+        playlist: &Playlist,
+        change: impl FnOnce(&mut ManagedPlaylist, &LibraryIndex),
+    ) -> Result<()> {
+        self.check_managed(playlist)?;
+        self.change_playlists(|index| {
+            let mut p = ManagedPlaylist::read(Path::new(&playlist.path))?;
+            change(&mut p, index);
+            p.write()
+        })
+    }
+
+    pub fn delete_playlist(self: &Arc<Self>, playlist: &Playlist) -> Result<()> {
+        self.check_managed(playlist)?;
+        self.change_playlists(|_| Ok(std::fs::remove_file(&playlist.path)?))
+    }
+
+    fn check_managed(&self, playlist: &Playlist) -> Result<()> {
+        if !self.is_managed_playlist(playlist) {
+            bail!("“{}” is a file on the music share and read-only here", playlist.name);
+        }
+        Ok(())
+    }
+
+    fn change_playlists(
+        self: &Arc<Self>,
+        write: impl FnOnce(&LibraryIndex) -> Result<()>,
+    ) -> Result<()> {
+        let sources = self.playlists.lock().unwrap();
+        let index = self.index.load_full();
+        write(&index)?;
+        let next_id = self.store.next_update_id()?;
+        self.publish(&index, &sources, next_id);
+        Ok(())
     }
 
     pub async fn refresh_radio_browser(self: &Arc<Self>) {
@@ -250,8 +417,11 @@ impl AppState {
     }
 
     pub fn record_track_play(&self, track_id: u64, path: &str) {
-        let now = Utc::now().timestamp();
-        if let Ok((cnt, ts)) = self.store.record_play(path, now) {
+        self.record_track_play_at(track_id, path, Utc::now().timestamp());
+    }
+
+    pub fn record_track_play_at(&self, track_id: u64, path: &str, played_at: i64) {
+        if let Ok((cnt, ts)) = self.store.record_play(path, played_at) {
             self.play_counters.record(track_id, cnt, ts);
         }
     }

@@ -21,6 +21,8 @@ const SCROBBLE_QUEUE_TABLE: TableDefinition<u64, &[u8]> =
     TableDefinition::new("scrobble_queue_v1");
 /// Oldest entries are dropped beyond this, e.g. when a service stays unreachable for months.
 const MAX_QUEUED_SCROBBLES: u64 = 5_000;
+/// Bounds RAM when an app fetches every cover of the library in one go.
+const ART_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,10 +46,54 @@ pub struct PlayHistory {
     pub last_played: Option<i64>,
 }
 
+/// Existing history always wins: plays may have been recorded while the scan was running.
+fn ensure_history(table: &mut redb::Table<&str, &[u8]>, track: &Track) -> Result<()> {
+    if table.get(track.path.as_str())?.is_none() {
+        let hist = PlayHistory {
+            added_at: track.added_at,
+            play_count: track.play_count,
+            last_played: track.last_played,
+        };
+        table.insert(track.path.as_str(), postcard::to_allocvec(&hist)?.as_slice())?;
+    }
+    Ok(())
+}
+
+fn bump_update_id(txn: &redb::WriteTransaction) -> Result<u32> {
+    let mut table = txn.open_table(META_TABLE)?;
+    let cur = table.get("system_update_id")?.map_or(0, |v| v.value());
+    let next = (cur as u32).wrapping_add(1).max(1);
+    table.insert("system_update_id", next as u64)?;
+    Ok(next)
+}
+
 pub struct LibraryStore {
     db: Database,
     art_dir: PathBuf,
-    art_lru: Mutex<LruCache<String, (Vec<u8>, String)>>,
+    art_lru: Mutex<ArtCache>,
+}
+
+struct ArtCache {
+    entries: LruCache<String, (Vec<u8>, String)>,
+    bytes: usize,
+}
+
+impl ArtCache {
+    fn put(&mut self, key: String, value: (Vec<u8>, String)) {
+        if value.0.len() > ART_CACHE_BYTES / 8 {
+            return;
+        }
+        self.bytes += value.0.len();
+        if let Some((_, (old, _))) = self.entries.push(key, value) {
+            self.bytes -= old.len();
+        }
+        while self.bytes > ART_CACHE_BYTES {
+            let Some((_, (old, _))) = self.entries.pop_lru() else {
+                break;
+            };
+            self.bytes -= old.len();
+        }
+    }
 }
 
 impl LibraryStore {
@@ -67,7 +113,10 @@ impl LibraryStore {
         Ok(Self {
             db,
             art_dir: art_dir.to_path_buf(),
-            art_lru: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
+            art_lru: Mutex::new(ArtCache {
+                entries: LruCache::new(NonZeroUsize::new(512).unwrap()),
+                bytes: 0,
+            }),
         })
     }
 
@@ -122,13 +171,7 @@ impl LibraryStore {
             for track in tracks {
                 let bytes = postcard::to_allocvec(track)?;
                 t_table.insert(track.path.as_str(), bytes.as_slice())?;
-                let hist = PlayHistory {
-                    added_at: track.added_at,
-                    play_count: track.play_count,
-                    last_played: track.last_played,
-                };
-                let hbytes = postcard::to_allocvec(&hist)?;
-                h_table.insert(track.path.as_str(), hbytes.as_slice())?;
+                ensure_history(&mut h_table, track)?;
             }
 
             let _ = write_txn.delete_table(PLAYLISTS_TABLE);
@@ -138,16 +181,48 @@ impl LibraryStore {
                 p_table.insert(pl.path.as_str(), bytes.as_slice())?;
             }
 
-            let mut m_table = write_txn.open_table(META_TABLE)?;
-            let cur = m_table
-                .get("system_update_id")?
-                .map(|v| v.value())
-                .unwrap_or(0);
-            next_update_id = (cur as u32).wrapping_add(1).max(1);
-            m_table.insert("system_update_id", next_update_id as u64)?;
+            next_update_id = bump_update_id(&write_txn)?;
         }
         write_txn.commit()?;
         Ok(next_update_id)
+    }
+
+    /// Persist a folder rescan without rewriting the rest of the library.
+    pub fn save_changes(
+        &self,
+        changed: &[&Track],
+        removed: &[String],
+        playlists: &[Playlist],
+    ) -> Result<u32> {
+        let write_txn = self.db.begin_write()?;
+        let next_update_id;
+        {
+            let mut t_table = write_txn.open_table(TRACKS_TABLE)?;
+            let mut h_table = write_txn.open_table(PLAY_HISTORY_TABLE)?;
+            for path in removed {
+                t_table.remove(path.as_str())?;
+            }
+            for track in changed {
+                let bytes = postcard::to_allocvec(track)?;
+                t_table.insert(track.path.as_str(), bytes.as_slice())?;
+                ensure_history(&mut h_table, track)?;
+            }
+            let _ = write_txn.delete_table(PLAYLISTS_TABLE);
+            let mut p_table = write_txn.open_table(PLAYLISTS_TABLE)?;
+            for pl in playlists {
+                p_table.insert(pl.path.as_str(), postcard::to_allocvec(pl)?.as_slice())?;
+            }
+            next_update_id = bump_update_id(&write_txn)?;
+        }
+        write_txn.commit()?;
+        Ok(next_update_id)
+    }
+
+    pub fn next_update_id(&self) -> Result<u32> {
+        let write_txn = self.db.begin_write()?;
+        let id = bump_update_id(&write_txn)?;
+        write_txn.commit()?;
+        Ok(id)
     }
 
     pub fn get_system_update_id(&self) -> Result<u32> {
@@ -162,6 +237,7 @@ impl LibraryStore {
     pub fn record_play(&self, path: &str, now_ts: i64) -> Result<(u32, i64)> {
         let write_txn = self.db.begin_write()?;
         let new_count;
+        let last_played;
         {
             let mut h_table = write_txn.open_table(PLAY_HISTORY_TABLE)?;
             let mut hist = h_table
@@ -173,13 +249,15 @@ impl LibraryStore {
                     last_played: None,
                 });
             hist.play_count = hist.play_count.saturating_add(1);
-            hist.last_played = Some(now_ts);
+            // Apps report offline plays late; an older one must not hide a newer one.
+            hist.last_played = hist.last_played.max(Some(now_ts));
+            last_played = hist.last_played.unwrap_or(now_ts);
             new_count = hist.play_count;
             let bytes = postcard::to_allocvec(&hist)?;
             h_table.insert(path, bytes.as_slice())?;
         }
         write_txn.commit()?;
-        Ok((new_count, now_ts))
+        Ok((new_count, last_played))
     }
 
     pub fn enqueue_scrobble(&self, item: &QueuedScrobble) -> Result<()> {
@@ -286,7 +364,7 @@ impl LibraryStore {
         };
 
         if let Ok(mut guard) = self.art_lru.lock() {
-            if let Some(hit) = guard.get(&lookup_key) {
+            if let Some(hit) = guard.entries.get(&lookup_key) {
                 return Some(hit.clone());
             }
         }
@@ -316,6 +394,38 @@ impl LibraryStore {
             guard.put(actual_key, (bytes.clone(), mime.clone()));
         }
         Some((bytes, mime))
+    }
+
+    /// Cover art no larger than `size` where that is worth the work. Decodes images: call it from
+    /// a blocking context.
+    pub fn get_artwork_sized(&self, key: &str, size: Option<u32>, thumb: u32) -> Option<(Vec<u8>, String)> {
+        /// One intermediate size keeps the cache useful whatever pixel count apps ask for.
+        const MEDIUM: u32 = 640;
+        const SMALL_ENOUGH: usize = 200 * 1024;
+        match size {
+            Some(s) if s <= thumb => return self.get_artwork_thumb(key),
+            Some(s) if s <= MEDIUM => {}
+            _ => return self.get_artwork(key),
+        }
+        let cache_key = format!("{key}@{MEDIUM}");
+        if let Some(hit) = self.art_lru.lock().unwrap().entries.get(&cache_key) {
+            return Some(hit.clone());
+        }
+        let original = self.get_artwork(key)?;
+        if original.0.len() <= SMALL_ENOUGH {
+            return Some(original);
+        }
+        let Ok(img) = image::load_from_memory(&original.0) else {
+            return Some(original);
+        };
+        let mut out = std::io::Cursor::new(Vec::new());
+        let small = img.thumbnail(MEDIUM, MEDIUM).to_rgb8();
+        if small.write_to(&mut out, image::ImageFormat::Jpeg).is_err() {
+            return Some(original);
+        }
+        let art = (out.into_inner(), "image/jpeg".to_string());
+        self.art_lru.lock().unwrap().put(cache_key, art.clone());
+        Some(art)
     }
 
     pub fn count_artwork_files(&self) -> usize {

@@ -42,6 +42,23 @@ The browse tree is plain text: one path per line, levels separated by backslashe
 - **Decision:** Plain HTTP uses a Tokio socket. HTTPS runs the QTS `curl`, configured through stdin so tokens never appear in the process list. Redirects are not followed.
 - **Consequences:** No new crates. HTTPS integrations fail with a clear message where `curl` is missing.
 
+### ADR-006: OpenSubsonic on the Shared Index
+- **Context:** Phone and desktop players speak Subsonic, not UPnP. A second library model would double RAM and drift apart.
+- **Decision:** `/rest/*` runs on the web port and reads the same `ArcSwap<LibraryIndex>`. Album and artist entries (`Catalog`) hold positions into the track list and are built on the first request. One JSON model is rendered as JSON or XML. Audio goes through `stream::deliver`, the code path UPnP uses.
+- **Authentication:** one generated password in its own scope. It must be readable, because token sign-in is `md5(password + salt)`; the PIN and API keys stay hashed and are not accepted here.
+- **Plays:** the protocol lets apps report plays, so sessions marked `self_reporting` never create events from delivery.
+- **Consequences:** No new crates, and no cost while no app connects. Ids are hashes of names and paths, so they survive rescans but change when an album is renamed.
+
+### ADR-007: Folder-Scoped Rescans
+- **Context:** Every file event used to walk the library, re-read all folder covers and rewrite the whole track table.
+- **Decision:** The watcher collects affected folders, waits for 1.5 s of quiet (20 s at most) and rescans only those on top of the current index. Only changed rows are written. Lost events or more than 500 folders fall back to a complete incremental scan.
+- **Consequences:** Cost follows the size of the change. Events for QTS thumbnails and unrelated files cause no scan at all.
+
+### ADR-008: App Playlists as Files in the Data Directory
+- **Context:** Apps create playlists; the music share must not be written to.
+- **Decision:** One `.m3u8` per playlist under `<data>/playlists`, holding track paths. They are merged into the index next to scanned playlists, under a lock shared with scan publication.
+- **Consequences:** UPnP players see them too. Tracks that are temporarily missing stay in the file.
+
 ---
 
 ## 3. Module Decomposition
@@ -56,6 +73,9 @@ The browse tree is plain text: one path per line, levels separated by backslashe
 | `src/browse.rs` | Browse tree parser/serializer & container/item evaluator (A–Z, Dynamic Browsing, smart playlists, folder tree) |
 | `src/playback.rs` | Live stream registry, per-client listening sessions, started/listened events |
 | `src/integrations.rs` | ListenBrainz and Last.fm submission, retry queue worker, webhook dispatch |
+| `src/stream.rs` | Audio delivery for both front ends: `Range`, DoP, FFmpeg |
+| `src/subsonic/` | OpenSubsonic endpoints, sign-in, catalog, JSON/XML rendering |
+| `src/playlists.rs` | Playlists created by apps |
 | `src/outbound.rs` | Outbound HTTP (Tokio socket) and HTTPS (system `curl`) |
 | `src/health.rs` | Read-only library audit |
 | `src/web/integrations.rs` | REST endpoints for streams, health, integrations and API keys |

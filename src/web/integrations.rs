@@ -9,6 +9,7 @@ use crate::integrations::{lastfm_begin, lastfm_finish, test_webhook, verify_list
 use crate::outbound::validate_url;
 use crate::state::AppState;
 use crate::store::ScrobbleService;
+use crate::subsonic::generate_password;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -34,6 +35,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/integrations/listenbrainz/verify", post(api_verify_listenbrainz))
         .route("/api/integrations/lastfm/start", post(api_lastfm_start))
         .route("/api/integrations/lastfm/finish", post(api_lastfm_finish))
+        .route("/api/subsonic", get(api_subsonic).post(api_save_subsonic))
         .route("/api/keys", get(api_list_keys).post(api_create_key))
         .route("/api/keys/{id}", delete(api_delete_key))
 }
@@ -257,6 +259,48 @@ async fn api_lastfm_finish(State(state): State<Arc<AppState>>, headers: HeaderMa
     state.shared.clear_service_status(ScrobbleService::LastFm);
     state.shared.wake_queue();
     Json(integrations_view(&state)).into_response()
+}
+
+/// The password is readable on purpose: it has to be typed into every app. API keys cannot read it.
+fn subsonic_view(state: &AppState) -> Response {
+    let c = state.config.read().unwrap().subsonic.clone();
+    Json(json!({ "enabled": c.enabled, "username": c.username, "password": c.password }))
+        .into_response()
+}
+
+async fn api_subsonic(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_pin(&state, &headers) {
+        return forbidden_for_keys(&state, &headers);
+    }
+    subsonic_view(&state)
+}
+
+#[derive(Deserialize)]
+struct SaveSubsonicReq {
+    enabled: Option<bool>,
+    #[serde(default)]
+    new_password: bool,
+}
+
+async fn api_save_subsonic(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SaveSubsonicReq>,
+) -> Response {
+    if !check_pin(&state, &headers) {
+        return forbidden_for_keys(&state, &headers);
+    }
+    let saved = state.update_config(|cfg| {
+        let c = &mut cfg.subsonic;
+        c.enabled = req.enabled.unwrap_or(c.enabled);
+        if req.new_password || (c.enabled && c.password.is_empty()) {
+            c.password = generate_password();
+        }
+    });
+    if let Err(e) = saved {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    subsonic_view(&state)
 }
 
 fn keys_view(state: &AppState) -> Value {

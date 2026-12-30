@@ -342,6 +342,26 @@ impl Default for IntegrationsConfig {
     }
 }
 
+/// Access for Subsonic apps. The protocol signs in with `md5(password + salt)`, so the password has
+/// to be kept readable; it is always generated here and opens nothing but `/rest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubsonicConfig {
+    pub enabled: bool,
+    pub username: String,
+    pub password: String,
+}
+
+impl Default for SubsonicConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            username: "sonic".to_string(),
+            password: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyConfig {
     pub id: String,
@@ -440,6 +460,7 @@ pub struct AppConfig {
 
     pub api_keys: Vec<ApiKeyConfig>,
     pub integrations: IntegrationsConfig,
+    pub subsonic: SubsonicConfig,
 }
 
 impl Default for AppConfig {
@@ -539,6 +560,7 @@ impl Default for AppConfig {
             pin_hash: None,
             api_keys: Vec::new(),
             integrations: IntegrationsConfig::default(),
+            subsonic: SubsonicConfig::default(),
         }
     }
 }
@@ -549,6 +571,7 @@ impl AppConfig {
         self.pin_hash = None;
         self.api_keys = Vec::new();
         self.integrations = IntegrationsConfig::default();
+        self.subsonic = SubsonicConfig::default();
     }
 
     /// Counterpart of `redact`: carry secrets over when a client-supplied config replaces `cur`.
@@ -556,6 +579,7 @@ impl AppConfig {
         self.pin_hash = cur.pin_hash.clone();
         self.api_keys = cur.api_keys.clone();
         self.integrations = cur.integrations.clone();
+        self.subsonic = cur.subsonic.clone();
     }
 
     pub fn custom_database_field_list(&self) -> Vec<String> {
@@ -610,6 +634,7 @@ pub struct ConfigPaths {
     pub db_file: PathBuf,
     pub art_dir: PathBuf,
     pub user_images_dir: PathBuf,
+    pub playlists_dir: PathBuf,
 }
 
 impl ConfigPaths {
@@ -620,6 +645,7 @@ impl ConfigPaths {
             db_file: data_dir.join("library.redb"),
             art_dir: data_dir.join("art_cache"),
             user_images_dir: data_dir.join("user_images"),
+            playlists_dir: data_dir.join("playlists"),
             data_dir,
         }
     }
@@ -631,6 +657,8 @@ impl ConfigPaths {
             .with_context(|| format!("failed to create art dir {}", self.art_dir.display()))?;
         fs::create_dir_all(&self.user_images_dir)
             .with_context(|| format!("failed to create user_images dir {}", self.user_images_dir.display()))?;
+        fs::create_dir_all(&self.playlists_dir)
+            .with_context(|| format!("failed to create {}", self.playlists_dir.display()))?;
         Ok(())
     }
 

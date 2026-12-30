@@ -1,17 +1,21 @@
 use anyhow::Result;
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sonic_upnp::config::ConfigPaths;
 use sonic_upnp::integrations::run_integrations;
+use sonic_upnp::scanner::{DirtyFolder, dirty_folders_for};
 use sonic_upnp::state::AppState;
 use sonic_upnp::upnp::server::build_upnp_router;
 use sonic_upnp::upnp::ssdp::run_ssdp;
 use sonic_upnp::web::server::build_web_router;
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio::time::{Duration, sleep};
+use tokio::sync::{Notify, watch};
+use tokio::time::{Duration, Instant, sleep, timeout};
 use tracing::{error, info, warn};
 
 fn resolve_data_dir() -> PathBuf {
@@ -101,7 +105,7 @@ async fn main() -> Result<()> {
     );
 
     let upnp_app = build_upnp_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
-    let web_app = build_web_router(state.clone());
+    let web_app = build_web_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
 
     // Spawn any configured enabled sub-instances on their own UPnP ports & UDNs
     let sub_instances = state.config.read().unwrap().sub_instances.clone();
@@ -227,6 +231,65 @@ fn spawn_periodic_rescan(state: Arc<AppState>, mut shutdown: watch::Receiver<boo
     });
 }
 
+/// Changes must stop for this long before a rescan starts.
+const QUIET: Duration = Duration::from_millis(1500);
+const MAX_SETTLE: Duration = Duration::from_secs(20);
+/// Beyond this many folders one pass over the whole library is cheaper.
+const MAX_DIRTY_FOLDERS: usize = 500;
+
+/// Folders touched since the last rescan, filled by the watcher thread.
+#[derive(Default)]
+struct FolderChanges {
+    folders: Mutex<BTreeSet<DirtyFolder>>,
+    /// Events were lost or there are too many folders: check the whole library.
+    everything: AtomicBool,
+    wake: Notify,
+}
+
+impl FolderChanges {
+    fn record(&self, event: notify::Result<notify::Event>) {
+        let dirty: Vec<DirtyFolder> = match event {
+            Ok(ev) if ev.need_rescan() => {
+                self.everything.store(true, Ordering::Relaxed);
+                self.wake.notify_one();
+                return;
+            }
+            Ok(ev) => {
+                let attributes_only = matches!(ev.kind, EventKind::Modify(ModifyKind::Metadata(_)));
+                if !(ev.kind.is_create() || ev.kind.is_modify() || ev.kind.is_remove()) {
+                    return;
+                }
+                ev.paths
+                    .iter()
+                    .filter(|p| !(attributes_only && p.is_dir()))
+                    .flat_map(|p| dirty_folders_for(p))
+                    .collect()
+            }
+            Err(e) => {
+                warn!("Folder watcher: {e}");
+                return;
+            }
+        };
+        if dirty.is_empty() {
+            return;
+        }
+        let mut folders = self.folders.lock().unwrap();
+        folders.extend(dirty);
+        if folders.len() > MAX_DIRTY_FOLDERS {
+            folders.clear();
+            self.everything.store(true, Ordering::Relaxed);
+        }
+        drop(folders);
+        self.wake.notify_one();
+    }
+
+    /// Changed folders, or `None` when the whole library has to be checked.
+    fn take(&self) -> Option<Vec<DirtyFolder>> {
+        let folders = std::mem::take(&mut *self.folders.lock().unwrap());
+        (!self.everything.swap(false, Ordering::Relaxed)).then(|| folders.into_iter().collect())
+    }
+}
+
 fn spawn_folder_watcher(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
     tokio::spawn(async move {
         let mut reload_rx = state.watch_reload_tx.subscribe();
@@ -250,19 +313,9 @@ fn spawn_folder_watcher(state: Arc<AppState>, mut shutdown: watch::Receiver<bool
                 }
             }
 
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(16);
-            let tx_cb = tx.clone();
-            let watcher_res =
-                notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                    if let Ok(ev) = res {
-                        if matches!(
-                            ev.kind,
-                            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                        ) {
-                            let _ = tx_cb.try_send(());
-                        }
-                    }
-                });
+            let changes = Arc::new(FolderChanges::default());
+            let sink = changes.clone();
+            let watcher_res = notify::recommended_watcher(move |res| sink.record(res));
 
             let mut watcher: RecommendedWatcher = match watcher_res {
                 Ok(w) => w,
@@ -295,11 +348,19 @@ fn spawn_folder_watcher(state: Arc<AppState>, mut shutdown: watch::Receiver<bool
                         info!("Folder watcher reloading watches after config update");
                         break;
                     }
-                    Some(()) = rx.recv() => {
-                        // Debounce burst file copies (e.g. ripping an album or saving a playlist)
-                        sleep(Duration::from_secs(4)).await;
-                        while rx.try_recv().is_ok() {}
-                        let _ = state.trigger_scan(false).await;
+                    _ = changes.wake.notified() => {
+                        // Let a copy or rip finish: wait for a quiet moment, but not forever.
+                        let deadline = Instant::now() + MAX_SETTLE;
+                        while Instant::now() < deadline
+                            && timeout(QUIET, changes.wake.notified()).await.is_ok() {}
+                        let _ = match changes.take() {
+                            Some(folders) => state.rescan_folders(folders).await,
+                            None => {
+                                // A scan already under way may have passed the change.
+                                drop(state.scan_lock.lock().await);
+                                state.trigger_scan(false).await
+                            }
+                        };
                     }
                 }
             }

@@ -1,16 +1,20 @@
 use crate::model::{AudioFormat, LibraryStats, Playlist, Track};
+use crate::subsonic::catalog::Catalog;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Immutable, lock-free snapshot of the entire indexed music library.
 /// Swapped atomically via ArcSwap after every scan so UPnP Browse/Search never blocks.
 #[derive(Debug, Default)]
 pub struct LibraryIndex {
-    pub tracks: Vec<Track>,
-    pub track_by_id: HashMap<u64, usize>,
+    pub tracks: Arc<Vec<Track>>,
+    pub track_by_id: Arc<HashMap<u64, usize>>,
     pub playlists: Vec<Playlist>,
     pub stats: LibraryStats,
     pub system_update_id: u32,
+    /// Built on first use, so servers without Subsonic apps never pay for it.
+    catalog: Arc<OnceLock<Catalog>>,
 }
 
 impl LibraryIndex {
@@ -67,12 +71,33 @@ impl LibraryIndex {
         };
 
         Self {
-            tracks,
-            track_by_id,
+            tracks: Arc::new(tracks),
+            track_by_id: Arc::new(track_by_id),
             playlists,
             stats,
             system_update_id,
+            catalog: Arc::default(),
         }
+    }
+
+    /// The same tracks with other playlists; shares everything derived from the tracks.
+    pub fn with_playlists(&self, playlists: Vec<Playlist>, system_update_id: u32) -> Self {
+        let mut stats = self.stats.clone();
+        stats.playlists = playlists.len();
+        stats.system_update_id = system_update_id;
+        Self {
+            tracks: self.tracks.clone(),
+            track_by_id: self.track_by_id.clone(),
+            playlists,
+            stats,
+            system_update_id,
+            catalog: self.catalog.clone(),
+        }
+    }
+
+    /// Albums and artists as Subsonic apps see them.
+    pub fn catalog(&self) -> &Catalog {
+        self.catalog.get_or_init(|| Catalog::build(&self.tracks))
     }
 
     pub fn get_track(&self, id: u64) -> Option<&Track> {
@@ -86,7 +111,7 @@ impl LibraryIndex {
             return self.tracks.iter().take(max_results).collect();
         }
         let mut results = Vec::new();
-        for t in &self.tracks {
+        for t in self.tracks.iter() {
             if matches_track_clauses(t, &parsed.clauses) {
                 results.push(t);
                 if results.len() >= max_results {

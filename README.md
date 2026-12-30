@@ -25,6 +25,8 @@ A statically linked UPnP/DLNA audio server written in Rust for QNAP NAS (QTS 4.x
   - **Library health:** missing cover art, year or genre, inconsistent album artists, split albums, possible duplicates (read-only)
   - **Scrobbling** to ListenBrainz and Last.fm with a persistent retry queue, and **webhooks** for playback and scan events
   - **API keys** for scripts, alongside the Web UI PIN
+  - **Music apps:** OpenSubsonic API for Symfonium, Feishin, Amperfy, Substreamer and similar players, sharing index, artwork and transcoding with the UPnP side
+  - **Folder-only rescans:** a changed file rescans its folder instead of the whole library
   - QNAP-hardened scanner automatically skipping `.@__thumb`, `@Recycle`, `.AppleDouble`, and `._*` metadata files
 
 ## Default Ports
@@ -37,14 +39,27 @@ Both ports can be changed in **Indexing & display**.
 ### Option 1: QNAP App Center (Recommended)
 1. Open **App Center** in QTS / QuTS hero.
 2. Open **Settings** (gear icon) -> **General** -> enable **Allow installation of applications without a valid digital signature**.
-3. Click **Install Manually** (`+` icon), select `dist/SonicUPnP_0.4.0_x86_64.qpkg`, and click **Install**.
+3. Click **Install Manually** (`+` icon), select `dist/SonicUPnP_0.5.0_x86_64.qpkg`, and click **Install**.
 4. Click **Open** on the Sonic UPnP app icon (or browse to `http://<qnap-ip>:45538/`).
 
 ### Option 2: Direct Install via SSH
 ```sh
-ssh admin@<qnap-ip> 'cat > /tmp/SonicUPnP_0.4.0_x86_64.qpkg' < dist/SonicUPnP_0.4.0_x86_64.qpkg
-ssh admin@<qnap-ip> "sh /tmp/SonicUPnP_0.4.0_x86_64.qpkg && rm -f /tmp/SonicUPnP_0.4.0_x86_64.qpkg"
+ssh admin@<qnap-ip> 'cat > /tmp/SonicUPnP_0.5.0_x86_64.qpkg' < dist/SonicUPnP_0.5.0_x86_64.qpkg
+ssh admin@<qnap-ip> "sh /tmp/SonicUPnP_0.5.0_x86_64.qpkg && rm -f /tmp/SonicUPnP_0.5.0_x86_64.qpkg"
 ```
+
+## Music apps (OpenSubsonic)
+Off by default. Turn it on under **Integrations → Music apps**, then add a *Subsonic* server in the app:
+
+- **Server:** `http://<qnap-ip>:45538`
+- **Username and password:** shown on the same page. Apps with API-key sign-in can use the password as the key.
+
+The password is generated, opens only `/rest`, and cannot change settings. It has to be stored readable in `config.toml`, because the Subsonic protocol signs in with an MD5 of password and salt. The connection is plain HTTP; use a VPN away from home.
+
+- **Streaming:** the original file, unless the app asks for a lower bit rate or another format. Lossy requests are answered with MP3, whatever codec the app prefers. Formats set to be converted under **Audio & DSP** reach apps as FLAC. If FFmpeg cannot read a file, the original is sent; the FFmpeg in QTS has no AAC, AC3 or DTS decoder, so M4A files with AAC are never converted. ReplayGain and output caps are not applied; apps get the ReplayGain values instead.
+- **Plays** count when the app reports them. They then update play counts, scrobble and trigger webhooks like UPnP plays.
+- **Playlists** created in an app are stored in Sonic UPnP's data directory and also appear on UPnP players. Playlist files on the music share are read-only in apps.
+- **Not supported yet:** favourites, ratings, lyrics, saved play queues, podcasts. Additional UPnP instances are not available to apps.
 
 ## Integrations
 ### What counts as a listen
@@ -52,7 +67,7 @@ DLNA servers never see play, pause or stop, only HTTP requests. Sonic UPnP count
 
 Limitation: if a player has already buffered the whole file, a pause or stop after that point is invisible to the server and the track may still be counted.
 
-Play counts used by Smart Folders are unchanged: they still increase when a stream starts.
+Play counts used by Smart Folders are unchanged: on UPnP players they still increase when a stream starts.
 
 ### Webhooks
 Each selected event is sent as a JSON `POST` and retried once. Events: `playback.started`, `playback.listened`, `scan.completed`, `scan.failed`.
@@ -61,7 +76,7 @@ Each selected event is sent as a JSON `POST` and retried once. Events: `playback
 {
   "event": "playback.started",
   "timestamp": "2026-12-30T13:00:00+00:00",
-  "server": { "name": "Sonic UPnP", "version": "0.4.0" },
+  "server": { "name": "Sonic UPnP", "version": "0.5.0" },
   "data": { "client_ip": "192.168.1.50", "user_agent": "…", "started_at": 1798635600, "track": { "title": "…", "artist": "…", "album": "…" } }
 }
 ```

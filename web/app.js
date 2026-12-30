@@ -88,6 +88,7 @@
         loadHealth();
       } else if (target === "integrations") {
         loadIntegrations();
+        loadApps();
       } else if (target === "overview") {
         refreshStreams();
       }
@@ -401,6 +402,60 @@
       showBanner(e.message, "err");
     }
   });
+
+  // Music apps
+  function renderApps(data) {
+    $("app-state").textContent = data.enabled ? "On" : "Off";
+    $("app-login").classList.toggle("hidden", !data.enabled);
+    $("app-new").classList.toggle("hidden", !data.enabled);
+    $("app-url").value = location.origin;
+    $("app-user").value = data.username;
+    $("app-password").value = data.password;
+    const toggle = $("app-toggle");
+    toggle.disabled = false;
+    toggle.textContent = data.enabled ? "Turn off" : "Turn on";
+    toggle.className = data.enabled ? "btn btn-secondary" : "btn btn-primary";
+    toggle.dataset.enabled = data.enabled;
+  }
+
+  function showAppPassword(visible) {
+    $("app-password").type = visible ? "text" : "password";
+    $("app-show").textContent = visible ? "Hide password" : "Show password";
+  }
+
+  async function loadApps() {
+    showAppPassword(false);
+    try {
+      renderApps(await api("/api/subsonic"));
+    } catch (e) {
+      $("app-state").textContent = `Could not load: ${e.message}`;
+    }
+  }
+
+  async function saveApps(change, message) {
+    try {
+      renderApps(await postJson("/api/subsonic", change));
+      showBanner(message, "ok");
+    } catch (e) {
+      showBanner(e.message, "err");
+    }
+  }
+
+  $("app-show").addEventListener("click", () => showAppPassword($("app-password").type === "password"));
+
+  $("app-toggle").addEventListener("click", () => {
+    if ($("app-toggle").dataset.enabled !== "true") {
+      saveApps({ enabled: true }, "Music apps can connect now.");
+      return;
+    }
+    openConfirm("Turn off access for music apps?", "Connected apps stop working until you turn it on again. The password is kept.",
+      () => saveApps({ enabled: false }, "Music apps can no longer connect."));
+  });
+
+  $("app-new").addEventListener("click", () => openConfirm(
+    "Create a new password?",
+    "The current password stops working immediately. Every app has to be signed in again with the new one.",
+    () => saveApps({ new_password: true }, "New password created.")));
 
   // API keys
   function renderKeys(data) {

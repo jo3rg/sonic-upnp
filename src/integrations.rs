@@ -155,7 +155,7 @@ fn active_services(cfg: &IntegrationsConfig) -> Vec<ScrobbleService> {
     out
 }
 
-async fn handle_playback(state: &Arc<AppState>, event: PlaybackEvent) {
+pub async fn handle_playback(state: &Arc<AppState>, event: PlaybackEvent) {
     let (name, client_ip, user_agent, track, started_at) = match event {
         PlaybackEvent::Started {
             client_ip,
@@ -541,7 +541,7 @@ pub async fn test_webhook(state: &AppState, url: &str) -> Result<String, String>
 }
 
 /// MD5 (RFC 1321). Only used because Last.fm mandates it for request signatures.
-fn md5(data: &[u8]) -> [u8; 16] {
+pub fn md5(data: &[u8]) -> [u8; 16] {
     const S: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
     let mut h: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     let mut msg = data.to_vec();

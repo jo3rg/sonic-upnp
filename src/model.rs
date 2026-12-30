@@ -171,6 +171,15 @@ impl AudioFormat {
         }
     }
 
+    /// Always lossless. M4A is not listed because it can hold AAC as well as ALAC.
+    pub fn is_lossless(&self) -> bool {
+        matches!(
+            self,
+            Self::Flac | Self::Dsf | Self::Dff | Self::Wav | Self::W64 | Self::Aiff
+                | Self::WavPack | Self::Ape | Self::Tak | Self::Shn | Self::Tta | Self::Mlp
+        )
+    }
+
     pub fn is_dsd(&self) -> bool {
         matches!(self, Self::Dsf | Self::Dff)
     }
@@ -307,7 +316,7 @@ impl Track {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Playlist {
     pub name: String,
     pub path: String,

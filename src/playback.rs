@@ -70,6 +70,8 @@ pub struct StreamRequest {
     /// Bytes this particular response will carry; unknown for live transcodes.
     pub response_bytes: Option<u64>,
     pub range_start: u64,
+    /// The app reports plays itself, so delivery must not be turned into events as well.
+    pub self_reporting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +115,7 @@ struct Session {
     open: Vec<OpenStream>,
     announced: bool,
     listened: bool,
+    self_reporting: bool,
 }
 
 impl Session {
@@ -129,6 +132,7 @@ impl Session {
             open: Vec::new(),
             announced: false,
             listened: false,
+            self_reporting: req.self_reporting,
         }
     }
 
@@ -170,6 +174,9 @@ impl Session {
     }
 
     fn settle(&mut self, client_ip: &str, now: i64, out: &mut Vec<PlaybackEvent>) {
+        if self.self_reporting {
+            return;
+        }
         let heard = self.listened_ms(now);
         if !self.announced && heard >= SETTLE_MS {
             self.announced = true;
@@ -223,6 +230,7 @@ impl Session {
             bytes_sent: self.bytes(),
             total_bytes: self.total_bytes,
             listened: self.listened,
+            self_reporting: self.self_reporting,
         }
     }
 }
@@ -242,6 +250,7 @@ pub struct SessionView {
     pub bytes_sent: u64,
     pub total_bytes: Option<u64>,
     pub listened: bool,
+    pub self_reporting: bool,
 }
 
 #[derive(Debug)]
@@ -260,9 +269,12 @@ impl ClientSessions {
     }
 }
 
+/// A phone can run a Subsonic app and a UPnP player at once, so the two never share a session.
+type ClientKey = (String, bool);
+
 #[derive(Debug, Default)]
 struct Inner {
-    clients: HashMap<String, ClientSessions>,
+    clients: HashMap<ClientKey, ClientSessions>,
     outbox: Vec<PlaybackEvent>,
     next_id: u64,
 }
@@ -290,16 +302,17 @@ impl PlaybackTracker {
         let id = inner.next_id;
         let ip = req.client_ip.as_str();
 
-        if !inner.clients.contains_key(ip) {
+        let key: ClientKey = (req.client_ip.clone(), req.self_reporting);
+        if !inner.clients.contains_key(&key) {
             inner.clients.insert(
-                ip.to_string(),
+                key.clone(),
                 ClientSessions {
                     current: Session::new(&req, now),
                     pending: None,
                 },
             );
         }
-        let client = inner.clients.get_mut(ip).expect("client inserted above");
+        let client = inner.clients.get_mut(&key).expect("client inserted above");
         let session = if client.current.track.id == req.track.id {
             // Repeat-one: the same track from the top once the previous pass has run its length.
             let cur = &client.current;
@@ -330,7 +343,7 @@ impl PlaybackTracker {
 
         StreamGuard {
             tracker: self.clone(),
-            client_ip: req.client_ip,
+            client: key,
             id,
             response_bytes: req.response_bytes,
             counter,
@@ -339,7 +352,7 @@ impl PlaybackTracker {
 
     fn close_at(
         &self,
-        ip: &str,
+        key: &ClientKey,
         id: u64,
         counter: &StreamCounter,
         response_bytes: Option<u64>,
@@ -347,9 +360,10 @@ impl PlaybackTracker {
     ) {
         let mut guard = self.lock();
         let inner = &mut *guard;
-        let Some(client) = inner.clients.get_mut(ip) else {
+        let Some(client) = inner.clients.get_mut(key) else {
             return;
         };
+        let ip = key.0.as_str();
         let bytes = counter.bytes.load(Ordering::Relaxed);
         let finished = match response_bytes {
             Some(expected) => bytes >= expected,
@@ -383,7 +397,7 @@ impl PlaybackTracker {
     fn tick_at(&self, now: i64) -> Vec<PlaybackEvent> {
         let mut guard = self.lock();
         let inner = &mut *guard;
-        for (ip, client) in inner.clients.iter_mut() {
+        for ((ip, _), client) in inner.clients.iter_mut() {
             client.current.settle(ip, now, &mut inner.outbox);
             let ended = now >= client.current.started_ms + client.current.duration_ms();
             if client.pending.is_some() && ended {
@@ -400,7 +414,7 @@ impl PlaybackTracker {
         let now = Utc::now().timestamp_millis();
         let inner = self.lock();
         let mut out = Vec::new();
-        for (ip, c) in &inner.clients {
+        for ((ip, _), c) in &inner.clients {
             out.push(c.current.view(ip, now, false));
             if let Some(p) = &c.pending {
                 out.push(p.view(ip, now, true));
@@ -418,7 +432,7 @@ impl PlaybackTracker {
 #[derive(Debug)]
 pub struct StreamGuard {
     tracker: Arc<PlaybackTracker>,
-    client_ip: String,
+    client: ClientKey,
     id: u64,
     response_bytes: Option<u64>,
     counter: Arc<StreamCounter>,
@@ -433,7 +447,7 @@ impl StreamGuard {
 impl Drop for StreamGuard {
     fn drop(&mut self) {
         self.tracker.close_at(
-            &self.client_ip,
+            &self.client,
             self.id,
             &self.counter,
             self.response_bytes,
@@ -504,6 +518,7 @@ mod tests {
             total_bytes: total,
             response_bytes: total,
             range_start: 0,
+            self_reporting: false,
         }
     }
 
@@ -513,7 +528,7 @@ mod tests {
 
     /// End a stream at a chosen time instead of the wall clock used by `Drop`.
     fn close(t: &PlaybackTracker, g: StreamGuard, now: i64) {
-        t.close_at(&g.client_ip, g.id, &g.counter, g.response_bytes, now);
+        t.close_at(&g.client, g.id, &g.counter, g.response_bytes, now);
     }
 
     fn listened(ev: &[PlaybackEvent]) -> Vec<u64> {
@@ -611,6 +626,20 @@ mod tests {
         send(&a3, 1000);
         assert_eq!(listened(&t.tick_at(6 * MIN)), [1]);
         close(&t, a3, 6 * MIN);
+    }
+
+    #[test]
+    fn self_reporting_apps_are_listed_but_never_counted_from_delivery() {
+        let t = Arc::new(PlaybackTracker::default());
+        let mut app = req(1, 4, Some(1000));
+        app.self_reporting = true;
+        let a = t.open_at(app, 0);
+        let upnp = t.open_at(req(2, 4, Some(1000)), 0); // same device, other protocol
+        send(&a, 1000);
+        send(&upnp, 1000);
+        assert_eq!(t.sessions().len(), 2);
+        assert_eq!(listened(&t.tick_at(2 * MIN)), [2]);
+        drop((a, upnp));
     }
 
     #[test]

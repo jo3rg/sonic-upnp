@@ -45,6 +45,7 @@ pub fn build_web_router(state: Arc<AppState>) -> Router {
         .route("/api/backup/export", get(api_export_backup))
         .route("/api/backup/import", post(api_import_backup))
         .merge(super::integrations::routes())
+        .merge(crate::subsonic::routes())
         .with_state(state)
 }
 
@@ -94,7 +95,7 @@ pub(super) fn error(status: StatusCode, message: impl ToString) -> Response {
 /// API keys must not be able to mint further keys or replace the PIN.
 pub(super) fn forbidden_for_keys(state: &AppState, headers: &HeaderMap) -> Response {
     if has_api_key(state, headers) {
-        error(StatusCode::FORBIDDEN, "Sign in with the PIN to manage the PIN or API keys")
+        error(StatusCode::FORBIDDEN, "Sign in with the PIN to manage the PIN, API keys or app passwords")
     } else {
         unauthorized()
     }

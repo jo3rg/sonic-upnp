@@ -33,7 +33,7 @@
 - **Dual-Mode Synchronized Browse Tree Editor with Live Preview:** Users can edit their UPnP Browse Tree either visually (tree rows with inline category picker, `A–Z` and `Track list` switches, insert before/into/after, move up/down, delete) or in plain text (`{_a_to_z_}`, `{_no_track_list_}`), and immediately see the effective UPnP container hierarchy without guessing syntax.
 
 - **Now playing states what the server knows.** It reports delivery ("Fully sent to client"), never "playing" or "paused", because DLNA does not expose the player state. A failed refresh keeps the last rows and marks them as old.
-- **Saved credentials are shown only as "Saved".** Empty fields keep the stored value; removing one is a separate, confirmed action.
+- **Saved credentials are shown only as "Saved".** Empty fields keep the stored value; removing one is a separate, confirmed action. The music app password is the exception: it has to be typed into every app, so it can be shown, but only in a PIN session and never by default.
 
 ## 5. Verification Plan
 - Run `awesome-webdesign-skill/scripts/audit_ui.py` against embedded `index.html`, `app.css`, and `app.js`.

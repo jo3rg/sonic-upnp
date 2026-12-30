@@ -27,6 +27,8 @@ use walkdir::{DirEntry, WalkDir};
 pub struct ScanOutput {
     pub tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
+    /// Every playlist file seen, including those without a single known track.
+    pub playlist_files: Vec<PathBuf>,
     pub errors: Vec<String>,
     pub duration_ms: u64,
     pub scanned_count: usize,
@@ -55,8 +57,12 @@ fn is_ignored_entry(entry: &DirEntry) -> bool {
     if entry.depth() == 0 {
         return false;
     }
-    // Skip QNAP Multimedia thumbnails (.@__thumb), recycle bins, and macOS AppleDouble forks
-    if name.starts_with("._")
+    is_ignored_name(name)
+}
+
+/// QNAP Multimedia thumbnails (.@__thumb), recycle bins, and macOS AppleDouble forks
+fn is_ignored_name(name: &str) -> bool {
+    name.starts_with("._")
         || name.eq_ignore_ascii_case(".@__thumb")
         || name.eq_ignore_ascii_case("@Recycle")
         || name.eq_ignore_ascii_case(".Recycle")
@@ -67,10 +73,6 @@ fn is_ignored_entry(entry: &DirEntry) -> bool {
         || name.eq_ignore_ascii_case(".fseventsd")
         || name.eq_ignore_ascii_case(".DS_Store")
         || name.eq_ignore_ascii_case("Thumbs.db")
-    {
-        return true;
-    }
-    false
 }
 
 pub fn run_scan(
@@ -91,11 +93,7 @@ pub fn run_scan(
         st.last_error = None;
     }
 
-    let allowed_exts: HashSet<String> = cfg
-        .include_formats
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect();
+    let allowed_exts = allowed_formats(cfg);
 
     let existing_tracks: HashMap<String, Track> = if full_rescan {
         HashMap::new()
@@ -105,8 +103,143 @@ pub fn run_scan(
     let play_history: HashMap<String, PlayHistory> =
         store.load_play_history().unwrap_or_default();
 
-    let exclusions = ExclusionRules::parse(&cfg.exclusions);
-    let renames = TagRenameRules::parse(&cfg.tag_renames);
+    // Phase 1: Fast directory walk skipping QNAP .@__thumb / @Recycle / AppleDouble
+    let mut found = Found::default();
+    for root in &cfg.media_folders {
+        status.lock().unwrap().current_folder = root.clone();
+        found.walk(Path::new(root), usize::MAX, Some(&allowed_exts));
+    }
+    for root in &cfg.playlist_folders {
+        found.walk(Path::new(root), usize::MAX, None);
+    }
+    let playlist_files = std::mem::take(&mut found.playlists);
+
+    let extracted = extract_tracks(found, cfg, store, &existing_tracks, &play_history, status);
+    let mut tracks = extracted.tracks;
+
+    // Phase 4: Tag renames, normalization, exclusions, and optional similar-artist deduplication
+    normalize_all(&mut tracks, cfg);
+    if cfg.combine_similar_artists {
+        canonicalize_similar_artists(&mut tracks);
+    }
+
+    tracks.sort_by(|a, b| a.path.cmp(&b.path));
+    let path_to_id: HashMap<&str, u64> = tracks.iter().map(|t| (t.path.as_str(), t.id)).collect();
+    let playlists = parse_playlists(&playlist_files, &path_to_id, &cfg.playlist_path_remaps);
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let (scanned_count, cached_count, errs) =
+        (extracted.scanned_count, extracted.cached_count, extracted.errors);
+
+    {
+        let mut st = status.lock().unwrap();
+        st.scanning = false;
+        st.files_scanned = scanned_count;
+        st.files_cached = cached_count;
+        st.files_errors = errs.len();
+        st.current_folder.clear();
+        st.last_scan_duration_ms = Some(duration_ms);
+        st.last_scan_finished_at = Some(Utc::now().to_rfc3339());
+    }
+
+    Ok(ScanOutput {
+        tracks,
+        playlists,
+        playlist_files,
+        errors: errs,
+        duration_ms,
+        scanned_count,
+        cached_count,
+    })
+}
+
+/// Files and folders found by a directory walk.
+#[derive(Default)]
+struct Found {
+    audio: Vec<(PathBuf, i64, u64, AudioFormat)>,
+    playlists: Vec<PathBuf>,
+    dirs: HashSet<PathBuf>,
+}
+
+impl Found {
+    /// `audio_exts` limits audio formats (empty = all); `None` collects playlists only.
+    fn walk(&mut self, root: &Path, max_depth: usize, audio_exts: Option<&HashSet<String>>) {
+        if !root.exists() {
+            return;
+        }
+        let walker = WalkDir::new(root)
+            .follow_links(true)
+            .max_depth(max_depth)
+            .into_iter()
+            .filter_entry(|e| !is_ignored_entry(e));
+        for entry in walker.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_dir() {
+                if audio_exts.is_some() {
+                    self.dirs.insert(path.to_path_buf());
+                }
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let ext = ext.to_ascii_lowercase();
+            if is_playlist_ext(&ext) {
+                self.playlists.push(path.to_path_buf());
+                continue;
+            }
+            let (Some(allowed), Some(fmt)) = (audio_exts, AudioFormat::from_extension(&ext)) else {
+                continue;
+            };
+            if !allowed.is_empty() && !allowed.contains(fmt.ext()) && !allowed.contains(&ext) {
+                continue;
+            }
+            let Ok(md) = entry.metadata() else {
+                continue;
+            };
+            if md.len() < 128 {
+                continue; // skip 0-byte or stub placeholder files
+            }
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            self.audio.push((path.to_path_buf(), mtime, md.len(), fmt));
+        }
+    }
+}
+
+fn is_playlist_ext(ext: &str) -> bool {
+    matches!(ext, "m3u" | "m3u8" | "pls")
+}
+
+fn allowed_formats(cfg: &AppConfig) -> HashSet<String> {
+    cfg.include_formats
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect()
+}
+
+struct Extracted {
+    tracks: Vec<Track>,
+    scanned_count: usize,
+    cached_count: usize,
+    errors: Vec<String>,
+}
+
+/// Read tags of new and changed files; unchanged ones are taken from `existing_tracks`.
+fn extract_tracks(
+    found: Found,
+    cfg: &AppConfig,
+    store: &Arc<LibraryStore>,
+    existing_tracks: &HashMap<String, Track>,
+    play_history: &HashMap<String, PlayHistory>,
+    status: &Mutex<ScanStatus>,
+) -> Extracted {
     let custom_fields: Vec<String> = cfg
         .custom_database_field_list()
         .into_iter()
@@ -114,96 +247,17 @@ pub fn run_scan(
         .collect();
     let ffprobe_bin = find_ffprobe(cfg);
 
-    // Phase 1: Fast directory walk skipping QNAP .@__thumb / @Recycle / AppleDouble
-    let mut audio_files: Vec<(PathBuf, i64, u64, AudioFormat)> = Vec::new();
-    let mut playlist_files: Vec<PathBuf> = Vec::new();
-    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
-
-    for root in &cfg.media_folders {
-        let root_path = Path::new(root);
-        if !root_path.exists() {
-            continue;
-        }
-        {
-            let mut st = status.lock().unwrap();
-            st.current_folder = root.clone();
-        }
-        let walker = WalkDir::new(root_path)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|e| !is_ignored_entry(e));
-
-        for entry in walker.flatten() {
-            let ft = entry.file_type();
-            if ft.is_dir() {
-                seen_dirs.insert(entry.path().to_path_buf());
-                continue;
-            }
-            if !ft.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            let ext_low = ext.to_ascii_lowercase();
-            if matches!(ext_low.as_str(), "m3u" | "m3u8" | "pls") {
-                playlist_files.push(path.to_path_buf());
-                continue;
-            }
-            if let Some(fmt) = AudioFormat::from_extension(&ext_low) {
-                if !allowed_exts.is_empty()
-                    && !allowed_exts.contains(fmt.ext())
-                    && !allowed_exts.contains(&ext_low)
-                {
-                    continue;
-                }
-                if let Ok(md) = entry.metadata() {
-                    if md.len() < 128 {
-                        continue; // skip 0-byte or stub placeholder files
-                    }
-                    let mtime = md
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    audio_files.push((path.to_path_buf(), mtime, md.len(), fmt));
-                }
-            }
-        }
-    }
-
-    for root in &cfg.playlist_folders {
-        let root_path = Path::new(root);
-        if !root_path.exists() {
-            continue;
-        }
-        let walker = WalkDir::new(root_path)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|e| !is_ignored_entry(e));
-        for entry in walker.flatten() {
-            if entry.file_type().is_file() {
-                if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
-                    if matches!(ext.to_ascii_lowercase().as_str(), "m3u" | "m3u8" | "pls") {
-                        playlist_files.push(entry.path().to_path_buf());
-                    }
-                }
-            }
-        }
-    }
-
     {
         let mut st = status.lock().unwrap();
-        st.files_discovered = audio_files.len();
+        st.files_discovered = found.audio.len();
     }
 
     // In-memory dedup cache mapping raw-bytes SHA256 prefix -> stored art_hash key
     let art_dedup: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
 
     // Phase 2: Pre-scan folder cover art in parallel
-    let folder_art_map: HashMap<String, String> = seen_dirs
+    let folder_art_map: HashMap<String, String> = found
+        .dirs
         .into_par_iter()
         .filter_map(|dir| {
             let art_path = find_folder_art(&dir)?;
@@ -221,7 +275,8 @@ pub fn run_scan(
     let error_counter = AtomicUsize::new(0);
     let errors_vec: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    let mut tracks: Vec<Track> = audio_files
+    let tracks: Vec<Track> = found
+        .audio
         .into_par_iter()
         .filter_map(|(path, mtime, size, format)| {
             let path_str = path.to_string_lossy().to_string();
@@ -231,21 +286,19 @@ pub fn run_scan(
                 .unwrap_or_default();
 
             // Fast incremental cache hit
-            if !full_rescan {
-                if let Some(cached) = existing_tracks.get(&path_str) {
-                    if cached.mtime == mtime && cached.size == size {
-                        let mut t = cached.clone();
-                        if let Some(hist) = play_history.get(&path_str) {
-                            t.added_at = hist.added_at;
-                            t.play_count = hist.play_count;
-                            t.last_played = hist.last_played;
-                        }
-                        if t.art_hash.is_none() {
-                            t.art_hash = folder_art_map.get(&folder_str).cloned();
-                        }
-                        cached_counter.fetch_add(1, Ordering::Relaxed);
-                        return Some(t);
+            if let Some(cached) = existing_tracks.get(&path_str) {
+                if cached.mtime == mtime && cached.size == size {
+                    let mut t = cached.clone();
+                    if let Some(hist) = play_history.get(&path_str) {
+                        t.added_at = hist.added_at;
+                        t.play_count = hist.play_count;
+                        t.last_played = hist.last_played;
                     }
+                    if t.art_hash.is_none() {
+                        t.art_hash = folder_art_map.get(&folder_str).cloned();
+                    }
+                    cached_counter.fetch_add(1, Ordering::Relaxed);
+                    return Some(t);
                 }
             }
 
@@ -263,7 +316,7 @@ pub fn run_scan(
                 &custom_fields,
                 ffprobe_bin.as_deref(),
                 now_ts,
-                &play_history,
+                play_history,
             ) {
                 Ok(t) => {
                     scanned_counter.fetch_add(1, Ordering::Relaxed);
@@ -293,49 +346,202 @@ pub fn run_scan(
         })
         .collect();
 
-    // Phase 4: Tag renames, normalization, exclusions, and optional similar-artist deduplication
+    Extracted {
+        tracks,
+        scanned_count: scanned_counter.into_inner(),
+        cached_count: cached_counter.into_inner(),
+        errors: errors_vec.into_inner().unwrap_or_default(),
+    }
+}
+
+fn normalize_all(tracks: &mut Vec<Track>, cfg: &AppConfig) {
+    let exclusions = ExclusionRules::parse(&cfg.exclusions);
+    let renames = TagRenameRules::parse(&cfg.tag_renames);
     tracks.retain_mut(|t| {
         renames.apply(t);
         normalize_track(t, cfg);
         !exclusions.should_exclude(t)
     });
-
-    if cfg.combine_similar_artists {
-        canonicalize_similar_artists(&mut tracks);
-    }
-
-    tracks.sort_by(|a, b| a.path.cmp(&b.path));
-    for t in &mut tracks {
+    for t in tracks {
         t.id = stable_track_id(&t.path);
     }
+}
+
+/// Something changed below or directly in this folder.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DirtyFolder {
+    pub path: PathBuf,
+    /// Whole subtree (folder created, moved or deleted) instead of just its own files.
+    pub recursive: bool,
+}
+
+impl DirtyFolder {
+    fn contains(&self, file: &Path) -> bool {
+        if self.recursive {
+            file.starts_with(&self.path)
+        } else {
+            file.parent() == Some(&self.path)
+        }
+    }
+}
+
+/// Which folders to rescan after a file system event on `path`. Empty when the event cannot
+/// affect the library, e.g. for the thumbnails QTS writes next to every cover.
+pub fn dirty_folders_for(path: &Path) -> Vec<DirtyFolder> {
+    let hidden = |c: std::path::Component| c.as_os_str().to_str().is_some_and(is_ignored_name);
+    if path.components().any(hidden) {
+        return Vec::new();
+    }
+    if path.is_dir() {
+        return vec![DirtyFolder { path: path.to_path_buf(), recursive: true }];
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let relevant = AudioFormat::from_extension(&ext).is_some()
+        || is_playlist_ext(&ext)
+        || matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp");
+    let mut out = Vec::new();
+    if let Some(parent) = path.parent().filter(|_| relevant) {
+        out.push(DirtyFolder { path: parent.to_path_buf(), recursive: false });
+    }
+    if !path.exists() {
+        // It may have been a folder; nothing below it can be left.
+        out.push(DirtyFolder { path: path.to_path_buf(), recursive: true });
+    }
+    out
+}
+
+pub struct FolderScanOutput {
+    /// The complete library after the change.
+    pub tracks: Vec<Track>,
+    /// Paths whose stored track has to be written again.
+    pub changed: HashSet<String>,
+    pub removed: Vec<String>,
+    pub playlists: Vec<Playlist>,
+    pub playlist_files: Vec<PathBuf>,
+    pub errors: Vec<String>,
+    pub duration_ms: u64,
+    pub scanned_count: usize,
+}
+
+/// Rescan only `dirty` folders on top of the current library.
+pub fn run_folder_scan(
+    cfg: &AppConfig,
+    store: &Arc<LibraryStore>,
+    status: &Mutex<ScanStatus>,
+    current: &[Track],
+    playlist_files: &[PathBuf],
+    old_errors: &[String],
+    dirty: &[DirtyFolder],
+) -> FolderScanOutput {
+    let started = Instant::now();
+    {
+        let mut st = status.lock().unwrap();
+        *st = ScanStatus {
+            scanning: true,
+            mode: "folder".to_string(),
+            last_scan_duration_ms: st.last_scan_duration_ms,
+            last_scan_finished_at: st.last_scan_finished_at.take(),
+            ..ScanStatus::default()
+        };
+    }
+    let is_dirty = |p: &Path| dirty.iter().any(|d| d.contains(p));
+    let below = |roots: &[String], p: &Path| roots.iter().any(|r| p.starts_with(r));
+
+    let allowed = allowed_formats(cfg);
+    let mut found = Found::default();
+    for d in dirty {
+        let depth = if d.recursive { usize::MAX } else { 1 };
+        if below(&cfg.media_folders, &d.path) {
+            found.walk(&d.path, depth, Some(&allowed));
+        } else if below(&cfg.playlist_folders, &d.path) {
+            found.walk(&d.path, depth, None);
+        }
+    }
+    // Overlapping dirty folders report the same file twice.
+    found.audio.sort_by(|a, b| a.0.cmp(&b.0));
+    found.audio.dedup_by(|a, b| a.0 == b.0);
+
+    let mut playlist_files: Vec<PathBuf> =
+        playlist_files.iter().filter(|p| !is_dirty(p)).cloned().collect();
+    playlist_files.append(&mut found.playlists);
+    playlist_files.sort();
+    playlist_files.dedup();
+
+    let visited: HashSet<String> =
+        found.audio.iter().map(|f| f.0.to_string_lossy().to_string()).collect();
+    let (inside, mut tracks): (Vec<Track>, Vec<Track>) =
+        current.iter().cloned().partition(|t| is_dirty(Path::new(&t.path)));
+    let before: HashMap<String, Track> =
+        inside.into_iter().map(|t| (t.path.clone(), t)).collect();
+    let history = store.load_play_history().unwrap_or_default();
+
+    let mut extracted = extract_tracks(found, cfg, store, &before, &history, status);
+    normalize_all(&mut extracted.tracks, cfg);
+
+    let mut changed = HashSet::new();
+    let mut kept = HashSet::new();
+    for t in &extracted.tracks {
+        kept.insert(t.path.as_str());
+        let same = before
+            .get(&t.path)
+            .is_some_and(|b| b.mtime == t.mtime && b.size == t.size && b.art_hash == t.art_hash);
+        if !same {
+            changed.insert(t.path.clone());
+        }
+    }
+    let removed: Vec<String> =
+        before.keys().filter(|p| !kept.contains(p.as_str())).cloned().collect();
+    tracks.append(&mut extracted.tracks);
+    if cfg.combine_similar_artists && !changed.is_empty() {
+        changed.extend(canonicalize_similar_artists(&mut tracks));
+    }
+    tracks.sort_by(|a, b| a.path.cmp(&b.path));
 
     let path_to_id: HashMap<&str, u64> = tracks.iter().map(|t| (t.path.as_str(), t.id)).collect();
     let playlists = parse_playlists(&playlist_files, &path_to_id, &cfg.playlist_path_remaps);
 
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let scanned_count = scanned_counter.load(Ordering::Relaxed);
-    let cached_count = cached_counter.load(Ordering::Relaxed);
-    let errs = errors_vec.into_inner().unwrap_or_default();
+    let mut errors: Vec<String> =
+        old_errors.iter().filter(|e| error_still_applies(e, &visited)).cloned().collect();
+    errors.append(&mut extracted.errors);
 
+    let duration_ms = started.elapsed().as_millis() as u64;
     {
         let mut st = status.lock().unwrap();
         st.scanning = false;
-        st.files_scanned = scanned_count;
-        st.files_cached = cached_count;
-        st.files_errors = errs.len();
-        st.current_folder.clear();
+        st.files_scanned = extracted.scanned_count;
+        st.files_cached = extracted.cached_count;
+        st.files_errors = errors.len();
         st.last_scan_duration_ms = Some(duration_ms);
         st.last_scan_finished_at = Some(Utc::now().to_rfc3339());
     }
-
-    Ok(ScanOutput {
+    FolderScanOutput {
         tracks,
+        changed,
+        removed,
         playlists,
-        errors: errs,
+        playlist_files,
+        errors,
         duration_ms,
-        scanned_count,
-        cached_count,
-    })
+        scanned_count: extracted.scanned_count,
+    }
+}
+
+/// Errors read `<path>: <reason>`. Keep those of files that exist and were not just read again.
+fn error_still_applies(error: &str, visited: &HashSet<String>) -> bool {
+    for (i, _) in error.match_indices(": ") {
+        let path = &error[..i];
+        if visited.contains(path) {
+            return false;
+        }
+        if Path::new(path).is_file() {
+            return true;
+        }
+    }
+    false
 }
 
 fn store_art_dedup(
@@ -989,8 +1195,9 @@ fn normalize_track(track: &mut Track, cfg: &AppConfig) {
     populate_multi_values(track);
 }
 
-/// Fold artist names that differ only in casing, whitespace, or punctuation to the most frequent spelling.
-fn canonicalize_similar_artists(tracks: &mut [Track]) {
+/// Fold artist names that differ only in casing, whitespace, or punctuation to the most frequent
+/// spelling. Returns the paths of all tracks that were adjusted.
+fn canonicalize_similar_artists(tracks: &mut [Track]) -> Vec<String> {
     let mut freq: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut register = |name: &str| {
         let key = similarity_key(name);
@@ -1019,25 +1226,26 @@ fn canonicalize_similar_artists(tracks: &mut [Track]) {
         })
         .collect();
 
-    let resolve = |s: &mut String| {
-        let k = similarity_key(s);
-        if let Some(best) = canonical.get(&k) {
-            if s != best {
-                *s = best.clone();
-            }
+    let resolve = |s: &mut String| match canonical.get(&similarity_key(s)) {
+        Some(best) if s != best => {
+            *s = best.clone();
+            true
         }
+        _ => false,
     };
 
+    let mut adjusted = Vec::new();
     for t in tracks.iter_mut() {
-        resolve(&mut t.artist);
-        resolve(&mut t.album_artist);
-        for a in &mut t.artists {
-            resolve(a);
+        let mut hit = resolve(&mut t.artist);
+        hit |= resolve(&mut t.album_artist);
+        for a in t.artists.iter_mut().chain(&mut t.album_artists) {
+            hit |= resolve(a);
         }
-        for aa in &mut t.album_artists {
-            resolve(aa);
+        if hit {
+            adjusted.push(t.path.clone());
         }
     }
+    adjusted
 }
 
 fn similarity_key(s: &str) -> String {
