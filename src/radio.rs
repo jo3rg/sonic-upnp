@@ -167,30 +167,34 @@ async fn http_get_plain(host: &str, port: u16, path: &str) -> anyhow::Result<Str
     stream.write_all(req.as_bytes()).await?;
     let mut raw = Vec::new();
     timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await??;
-    let text = String::from_utf8_lossy(&raw);
-    let Some((_, body)) = text.split_once("\r\n\r\n") else {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Ok(String::new());
     };
-    if text.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let body = &raw[split + 4..];
+    if head.contains("transfer-encoding: chunked") {
         Ok(decode_chunked(body))
     } else {
-        Ok(body.to_string())
+        Ok(String::from_utf8_lossy(body).into_owned())
     }
 }
 
-fn decode_chunked(body: &str) -> String {
-    let mut out = String::new();
+/// Works on bytes: chunk sizes count bytes and may split a multi-byte character.
+pub(crate) fn decode_chunked(body: &[u8]) -> String {
+    let mut out = Vec::new();
     let mut rest = body;
-    while let Some((size_line, after)) = rest.split_once("\r\n") {
+    while let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(&rest[..eol]);
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let after = &rest[eol + 2..];
         let Ok(len) = usize::from_str_radix(hex_part, 16) else {
             break;
         };
         if len == 0 || after.len() < len {
             break;
         }
-        out.push_str(&after[..len]);
-        rest = after[len..].strip_prefix("\r\n").unwrap_or(&after[len..]);
+        out.extend_from_slice(&after[..len]);
+        rest = after[len..].strip_prefix(b"\r\n").unwrap_or(&after[len..]);
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }

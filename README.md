@@ -21,6 +21,10 @@ A statically linked UPnP/DLNA audio server written in Rust for QNAP NAS (QTS 4.x
   - Control Point Management: Recent CPs, Allowed/Blocked lists, Control Point Overrides (`=PLAYSTATION 3`, `[ForceToWAVE]`, `[SimpleBrowse]`, `[NoBrowse]`, etc.)
   - Album Art & Icons: Embedded + folder art extraction with dedicated `browse_artwork_size` thumbnails, UpStream Artwork, custom user container images, and built-in PNG category/A–Z icons
   - Multi-Instance Support (including per-instance custom Browse Trees), Config Backup/Restore JSON, Indexing Error Log, and optional Web UI PIN lock
+  - **Now playing:** which client streams what, source vs. output format, direct / DoP / transcoded, ReplayGain, bytes sent
+  - **Library health:** missing cover art, year or genre, inconsistent album artists, split albums, possible duplicates (read-only)
+  - **Scrobbling** to ListenBrainz and Last.fm with a persistent retry queue, and **webhooks** for playback and scan events
+  - **API keys** for scripts, alongside the Web UI PIN
   - QNAP-hardened scanner automatically skipping `.@__thumb`, `@Recycle`, `.AppleDouble`, and `._*` metadata files
 
 ## Default Ports
@@ -33,14 +37,44 @@ Both ports can be changed in **Indexing & display**.
 ### Option 1: QNAP App Center (Recommended)
 1. Open **App Center** in QTS / QuTS hero.
 2. Open **Settings** (gear icon) -> **General** -> enable **Allow installation of applications without a valid digital signature**.
-3. Click **Install Manually** (`+` icon), select `dist/SonicUPnP_0.3.0_x86_64.qpkg`, and click **Install**.
+3. Click **Install Manually** (`+` icon), select `dist/SonicUPnP_0.4.0_x86_64.qpkg`, and click **Install**.
 4. Click **Open** on the Sonic UPnP app icon (or browse to `http://<qnap-ip>:45538/`).
 
 ### Option 2: Direct Install via SSH
 ```sh
-ssh admin@<qnap-ip> 'cat > /tmp/SonicUPnP_0.3.0_x86_64.qpkg' < dist/SonicUPnP_0.3.0_x86_64.qpkg
-ssh admin@<qnap-ip> "sh /tmp/SonicUPnP_0.3.0_x86_64.qpkg && rm -f /tmp/SonicUPnP_0.3.0_x86_64.qpkg"
+ssh admin@<qnap-ip> 'cat > /tmp/SonicUPnP_0.4.0_x86_64.qpkg' < dist/SonicUPnP_0.4.0_x86_64.qpkg
+ssh admin@<qnap-ip> "sh /tmp/SonicUPnP_0.4.0_x86_64.qpkg && rm -f /tmp/SonicUPnP_0.4.0_x86_64.qpkg"
 ```
+
+## Integrations
+### What counts as a listen
+DLNA servers never see play, pause or stop, only HTTP requests. Sonic UPnP counts a track as listened once half of it (at most 4 minutes) has passed **and** at least that much audio was delivered. Stopping early, skipping and gapless preloading are therefore not scrobbled. Tracks of 30 seconds or less never are.
+
+Limitation: if a player has already buffered the whole file, a pause or stop after that point is invisible to the server and the track may still be counted.
+
+Play counts used by Smart Folders are unchanged: they still increase when a stream starts.
+
+### Webhooks
+Each selected event is sent as a JSON `POST` and retried once. Events: `playback.started`, `playback.listened`, `scan.completed`, `scan.failed`.
+
+```json
+{
+  "event": "playback.started",
+  "timestamp": "2026-12-30T13:00:00+00:00",
+  "server": { "name": "Sonic UPnP", "version": "0.4.0" },
+  "data": { "client_ip": "192.168.1.50", "user_agent": "…", "started_at": 1798635600, "track": { "title": "…", "artist": "…", "album": "…" } }
+}
+```
+
+### API keys
+Create a key under **System → API keys**. Keys only restrict access once a PIN is set; without a PIN the API is open to your network.
+
+```sh
+curl -X POST -H "Authorization: Bearer sa_…" http://<qnap-ip>:45538/api/rescan
+curl -H "Authorization: Bearer sa_…" http://<qnap-ip>:45538/api/streams
+```
+
+HTTPS requests (Last.fm, ListenBrainz, `https://` webhooks) use the `curl` that ships with QTS. Tokens are stored in `config.toml` (readable by the service account only) and are left out of API responses and backups.
 
 ## Building from Source
 ```bash

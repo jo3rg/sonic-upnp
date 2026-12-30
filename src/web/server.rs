@@ -1,5 +1,5 @@
 use crate::browse::{parse_browse_tree, serialize_browse_tree};
-use crate::config::{AppConfig, BROWSE_OPTIONS, DEFAULT_CONTROL_POINT_OVERRIDES, SubInstanceConfig, hash_pin};
+use crate::config::{AppConfig, BROWSE_OPTIONS, DEFAULT_CONTROL_POINT_OVERRIDES, SubInstanceConfig, hash_api_key, hash_pin};
 use crate::model::{BrowseTreeNode, ControlPointRecord, LibraryStats, ScanStatus};
 use crate::state::AppState;
 use crate::transcode::find_ffmpeg;
@@ -44,10 +44,12 @@ pub fn build_web_router(state: Arc<AppState>) -> Router {
         .route("/api/instances/{id}", put(api_update_instance).delete(api_delete_instance))
         .route("/api/backup/export", get(api_export_backup))
         .route("/api/backup/import", post(api_import_backup))
+        .merge(super::integrations::routes())
         .with_state(state)
 }
 
-fn check_pin(state: &AppState, headers: &HeaderMap) -> bool {
+/// Browser session: PIN cookie, or no PIN configured.
+pub(super) fn check_pin(state: &AppState, headers: &HeaderMap) -> bool {
     let cfg = state.config.read().unwrap();
     let Some(expected) = cfg.pin_hash.as_deref() else {
         return true;
@@ -66,10 +68,42 @@ fn check_pin(state: &AppState, headers: &HeaderMap) -> bool {
     false
 }
 
-fn unauthorized() -> Response {
+/// Browser session or API key (`Authorization: Bearer <key>` / `X-API-Key: <key>`).
+pub(super) fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    check_pin(state, headers) || has_api_key(state, headers)
+}
+
+fn has_api_key(state: &AppState, headers: &HeaderMap) -> bool {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, key)| key);
+    let Some(key) = bearer.or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok())) else {
+        return false;
+    };
+    let hash = hash_api_key(key.trim());
+    state.config.read().unwrap().api_keys.iter().any(|k| k.hash == hash)
+}
+
+pub(super) fn error(status: StatusCode, message: impl ToString) -> Response {
+    (status, Json(serde_json::json!({ "error": message.to_string() }))).into_response()
+}
+
+/// API keys must not be able to mint further keys or replace the PIN.
+pub(super) fn forbidden_for_keys(state: &AppState, headers: &HeaderMap) -> Response {
+    if has_api_key(state, headers) {
+        error(StatusCode::FORBIDDEN, "Sign in with the PIN to manage the PIN or API keys")
+    } else {
+        unauthorized()
+    }
+}
+
+pub(super) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
-        Json(serde_json::json!({ "error": "PIN authentication required" })),
+        Json(serde_json::json!({ "error": "PIN or API key required" })),
     )
         .into_response()
 }
@@ -98,7 +132,7 @@ async fn serve_js() -> Response {
 
 async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let pin_enabled = state.config.read().unwrap().pin_hash.is_some();
-    let authenticated = check_pin(&state, &headers);
+    let authenticated = authorized(&state, &headers);
     Json(serde_json::json!({
         "pin_enabled": pin_enabled,
         "authenticated": authenticated
@@ -150,7 +184,7 @@ async fn auth_set_pin(
     Json(req): Json<SetPinReq>,
 ) -> Response {
     if !check_pin(&state, &headers) {
-        return unauthorized();
+        return forbidden_for_keys(&state, &headers);
     }
     let mut cfg = state.config.write().unwrap();
     if let Some(ref existing) = cfg.pin_hash {
@@ -215,7 +249,7 @@ struct StatusResponse {
 }
 
 async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let cfg = state.config.read().unwrap().clone();
@@ -258,11 +292,11 @@ async fn api_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 }
 
 async fn api_get_config(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let mut cfg = state.config.read().unwrap().clone();
-    cfg.pin_hash = None; // never expose hash to client
+    cfg.redact();
     Json(cfg).into_response()
 }
 
@@ -271,10 +305,10 @@ async fn api_save_config(
     headers: HeaderMap,
     Json(mut incoming): Json<AppConfig>,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
-    let (rescan_needed, watch_changed, old_pin) = {
+    let (rescan_needed, watch_changed) = {
         let cur = state.config.read().unwrap();
         let w_changed = cur.media_folders != incoming.media_folders
             || cur.playlist_folders != incoming.playlist_folders
@@ -293,20 +327,18 @@ async fn api_save_config(
             || cur.include_formats != incoming.include_formats
             || cur.exclusions != incoming.exclusions
             || cur.tag_renames != incoming.tag_renames;
-        (changed, w_changed, cur.pin_hash.clone())
+        (changed, w_changed)
     };
-    incoming.pin_hash = old_pin;
     if incoming.udn.trim().is_empty() {
         incoming.udn = format!("uuid:{}", Uuid::new_v4());
     }
-    if let Err(e) = state.paths.save_config(&incoming) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response();
+    let saved = state.update_config(|cfg| {
+        incoming.adopt_secrets(cfg);
+        *cfg = incoming;
+    });
+    if let Err(e) = saved {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
-    *state.config.write().unwrap() = incoming;
 
     if watch_changed {
         let next = state.watch_reload_tx.borrow().wrapping_add(1);
@@ -324,7 +356,7 @@ async fn api_save_config(
 }
 
 async fn api_rescan(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let st = state.clone();
@@ -335,7 +367,7 @@ async fn api_rescan(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 }
 
 async fn api_rescan_full(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let st = state.clone();
@@ -364,7 +396,7 @@ fn browse_options_for(state: &AppState) -> Vec<String> {
 }
 
 async fn api_get_browsetree(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let nodes = state.browse_tree.read().unwrap().clone();
@@ -388,7 +420,7 @@ async fn api_save_browsetree(
     headers: HeaderMap,
     Json(req): Json<SaveBrowseTreeReq>,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let text = if let Some(nodes) = req.nodes {
@@ -420,7 +452,7 @@ async fn api_save_browsetree(
 }
 
 async fn api_reset_browsetree(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     match state.reset_browse_tree_defaults() {
@@ -457,7 +489,7 @@ async fn api_fs_list(
     headers: HeaderMap,
     Query(q): Query<FsListQuery>,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let cur = q
@@ -524,7 +556,7 @@ async fn api_clear_control_points(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     state.control_points.write().unwrap().clear();
@@ -532,7 +564,7 @@ async fn api_clear_control_points(
 }
 
 async fn api_reset_overrides(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let saved = {
@@ -545,7 +577,7 @@ async fn api_reset_overrides(State(state): State<Arc<AppState>>, headers: Header
 }
 
 async fn api_get_errors(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let errs = state.indexing_errors.read().unwrap().clone();
@@ -553,7 +585,7 @@ async fn api_get_errors(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 }
 
 async fn api_clear_errors(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     state.indexing_errors.write().unwrap().clear();
@@ -561,7 +593,7 @@ async fn api_clear_errors(State(state): State<Arc<AppState>>, headers: HeaderMap
 }
 
 async fn api_refresh_radio(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     state.refresh_radio_browser().await;
@@ -571,7 +603,7 @@ async fn api_refresh_radio(State(state): State<Arc<AppState>>, headers: HeaderMa
 }
 
 async fn api_list_images(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let mut names = Vec::new();
@@ -593,7 +625,7 @@ async fn api_upload_image(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let mut saved_names = Vec::new();
@@ -646,7 +678,7 @@ async fn api_delete_image(
     headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     if name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -671,7 +703,7 @@ async fn api_add_instance(
     headers: HeaderMap,
     Json(req): Json<NewInstanceReq>,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let saved = {
@@ -717,7 +749,7 @@ async fn api_update_instance(
     AxumPath(id): AxumPath<u32>,
     Json(req): Json<UpdateInstanceReq>,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let saved = {
@@ -753,7 +785,7 @@ async fn api_delete_instance(
     headers: HeaderMap,
     AxumPath(id): AxumPath<u32>,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let saved = {
@@ -773,11 +805,11 @@ struct BackupBundle {
 }
 
 async fn api_export_backup(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
     let mut cfg = state.config.read().unwrap().clone();
-    cfg.pin_hash = None;
+    cfg.redact();
     let tree = state.browse_tree_raw.read().unwrap().clone();
     let bundle = BackupBundle {
         version: 1,
@@ -804,19 +836,16 @@ async fn api_import_backup(
     headers: HeaderMap,
     Json(mut bundle): Json<BackupBundle>,
 ) -> Response {
-    if !check_pin(&state, &headers) {
+    if !authorized(&state, &headers) {
         return unauthorized();
     }
-    let old_pin = state.config.read().unwrap().pin_hash.clone();
-    bundle.config.pin_hash = old_pin;
-    if let Err(e) = state.paths.save_config(&bundle.config) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response();
+    let saved = state.update_config(|cfg| {
+        bundle.config.adopt_secrets(cfg);
+        *cfg = bundle.config;
+    });
+    if let Err(e) = saved {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
-    *state.config.write().unwrap() = bundle.config;
     let _ = state.update_browse_tree_text(&bundle.browse_tree);
     let st = state.clone();
     tokio::spawn(async move {

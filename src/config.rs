@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -291,6 +292,67 @@ pub struct SubInstanceConfig {
     pub browse_tree: Option<String>,
 }
 
+pub const WEBHOOK_EVENTS: &[&str] = &[
+    "playback.started",
+    "playback.listened",
+    "scan.completed",
+    "scan.failed",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebhookConfig {
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub events: Vec<String>,
+}
+
+/// Outbound integrations. Contains credentials: never return this to a client as is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationsConfig {
+    pub listenbrainz_enabled: bool,
+    pub listenbrainz_url: String,
+    pub listenbrainz_token: String,
+    pub lastfm_enabled: bool,
+    pub lastfm_url: String,
+    pub lastfm_api_key: String,
+    pub lastfm_shared_secret: String,
+    pub lastfm_session_key: String,
+    pub lastfm_username: String,
+    pub webhooks: Vec<WebhookConfig>,
+}
+
+pub const DEFAULT_LISTENBRAINZ_URL: &str = "https://api.listenbrainz.org";
+
+impl Default for IntegrationsConfig {
+    fn default() -> Self {
+        Self {
+            listenbrainz_enabled: false,
+            listenbrainz_url: DEFAULT_LISTENBRAINZ_URL.to_string(),
+            listenbrainz_token: String::new(),
+            lastfm_enabled: false,
+            lastfm_url: "https://ws.audioscrobbler.com/2.0/".to_string(),
+            lastfm_api_key: String::new(),
+            lastfm_shared_secret: String::new(),
+            lastfm_session_key: String::new(),
+            lastfm_username: String::new(),
+            webhooks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyConfig {
+    pub id: String,
+    pub name: String,
+    /// SHA-256 of the full key; the key itself is shown once and never stored.
+    pub hash: String,
+    /// Leading characters, so the owner can tell keys apart.
+    pub prefix: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -375,6 +437,9 @@ pub struct AppConfig {
 
     // Optional PIN hash (SHA-256 hex)
     pub pin_hash: Option<String>,
+
+    pub api_keys: Vec<ApiKeyConfig>,
+    pub integrations: IntegrationsConfig,
 }
 
 impl Default for AppConfig {
@@ -472,11 +537,27 @@ impl Default for AppConfig {
             tag_renames: String::new(),
             sub_instances: Vec::new(),
             pin_hash: None,
+            api_keys: Vec::new(),
+            integrations: IntegrationsConfig::default(),
         }
     }
 }
 
 impl AppConfig {
+    /// Remove everything secret before the config leaves the server.
+    pub fn redact(&mut self) {
+        self.pin_hash = None;
+        self.api_keys = Vec::new();
+        self.integrations = IntegrationsConfig::default();
+    }
+
+    /// Counterpart of `redact`: carry secrets over when a client-supplied config replaces `cur`.
+    pub fn adopt_secrets(&mut self, cur: &AppConfig) {
+        self.pin_hash = cur.pin_hash.clone();
+        self.api_keys = cur.api_keys.clone();
+        self.integrations = cur.integrations.clone();
+    }
+
     pub fn custom_database_field_list(&self) -> Vec<String> {
         self.database_fields
             .lines()
@@ -501,6 +582,13 @@ pub fn hash_pin(pin: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"sonic-upnp-pin-v1:");
     hasher.update(pin.as_bytes());
+    hex_encode(&hasher.finalize())
+}
+
+pub fn hash_api_key(key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sonic-upnp-key-v1:");
+    hasher.update(key.as_bytes());
     hex_encode(&hasher.finalize())
 }
 
@@ -564,7 +652,14 @@ impl ConfigPaths {
         self.ensure_dirs()?;
         let text = toml::to_string_pretty(cfg)?;
         let tmp = self.config_file.with_extension("toml.tmp");
-        fs::write(&tmp, text)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600); // holds scrobbling tokens
+        }
+        opts.open(&tmp)?.write_all(text.as_bytes())?;
         fs::rename(&tmp, &self.config_file)?;
         Ok(())
     }

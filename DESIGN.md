@@ -13,7 +13,7 @@
   - Keyboard accessible, responsive down to 390px, tabular numerals for counts/ports/timings.
 
 ## 2. Layout Direction
-- **Chosen:** Compact top appliance bar (server identity, live state badge, UPnP/Web ports, primary **Rescan** action) + horizontal destination tabs (**Overview**, **Browse Tree**, **Folders**, **Settings**, **Rules & Backup**) over a single structured work region.
+- **Chosen:** Compact top appliance bar (server identity, live state badge, UPnP/Web ports, primary **Rescan** action) + horizontal destination tabs (**Overview**, **Browse tree**, **Folders**, **Audio & DSP**, **Indexing & display**, **Internet radio**, **Rules & control points**, **Library health**, **Integrations**, **System**) over a single structured work region.
 - **Tradeoff:** Chose top tabs over a permanent sidebar to maximize horizontal space for deep browse-tree hierarchies and wide folder paths on both laptops and QTS iframe windows (`1178×600`).
 
 ## 3. Design Tokens
@@ -31,6 +31,9 @@
 
 ## 4. Product-Specific Distinguishing Choice
 - **Dual-Mode Synchronized Browse Tree Editor with Live Preview:** Users can edit their UPnP Browse Tree either visually (tree rows with inline category picker, `A–Z` and `Track list` switches, insert before/into/after, move up/down, delete) or in plain text (`{_a_to_z_}`, `{_no_track_list_}`), and immediately see the effective UPnP container hierarchy without guessing syntax.
+
+- **Now playing states what the server knows.** It reports delivery ("Fully sent to client"), never "playing" or "paused", because DLNA does not expose the player state. A failed refresh keeps the last rows and marks them as old.
+- **Saved credentials are shown only as "Saved".** Empty fields keep the stored value; removing one is a separate, confirmed action.
 
 ## 5. Verification Plan
 - Run `awesome-webdesign-skill/scripts/audit_ui.py` against embedded `index.html`, `app.css`, and `app.js`.

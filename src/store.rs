@@ -1,8 +1,9 @@
 use crate::config::hex_encode;
 use crate::model::{Playlist, Track};
+use crate::playback::TrackInfo;
 use anyhow::{Context, Result};
 use lru::LruCache;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -15,6 +16,26 @@ const TRACKS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("tracks_
 const PLAY_HISTORY_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("play_history_v1");
 const PLAYLISTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("playlists_v1");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta_v1");
+
+const SCROBBLE_QUEUE_TABLE: TableDefinition<u64, &[u8]> =
+    TableDefinition::new("scrobble_queue_v1");
+/// Oldest entries are dropped beyond this, e.g. when a service stays unreachable for months.
+const MAX_QUEUED_SCROBBLES: u64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrobbleService {
+    ListenBrainz,
+    LastFm,
+}
+
+/// A listen that still has to reach one service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuedScrobble {
+    pub service: ScrobbleService,
+    pub track: TrackInfo,
+    pub listened_at: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PlayHistory {
@@ -40,6 +61,7 @@ impl LibraryStore {
             let _ = write_txn.open_table(PLAY_HISTORY_TABLE)?;
             let _ = write_txn.open_table(PLAYLISTS_TABLE)?;
             let _ = write_txn.open_table(META_TABLE)?;
+            let _ = write_txn.open_table(SCROBBLE_QUEUE_TABLE)?;
             write_txn.commit()?;
         }
         Ok(Self {
@@ -158,6 +180,49 @@ impl LibraryStore {
         }
         write_txn.commit()?;
         Ok((new_count, now_ts))
+    }
+
+    pub fn enqueue_scrobble(&self, item: &QueuedScrobble) -> Result<()> {
+        let bytes = postcard::to_allocvec(item)?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(SCROBBLE_QUEUE_TABLE)?;
+            let next = table.last()?.map_or(0, |(k, _)| k.value() + 1);
+            table.insert(next, bytes.as_slice())?;
+            while table.len()? > MAX_QUEUED_SCROBBLES {
+                table.pop_first()?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Pending listens, oldest first.
+    pub fn queued_scrobbles(&self) -> Result<Vec<(u64, QueuedScrobble)>> {
+        let table = self.db.begin_read()?.open_table(SCROBBLE_QUEUE_TABLE)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            if let Ok(item) = postcard::from_bytes(v.value()) {
+                out.push((k.value(), item));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn remove_scrobbles(&self, ids: &[u64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(SCROBBLE_QUEUE_TABLE)?;
+            for id in ids {
+                table.remove(id)?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
     }
 
     pub fn store_artwork(&self, data: &[u8], mime: &str) -> Result<String> {

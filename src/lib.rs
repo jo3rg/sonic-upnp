@@ -1,9 +1,13 @@
 pub mod browse;
 pub mod config;
 pub mod dsd;
+pub mod health;
 pub mod icons;
 pub mod index;
+pub mod integrations;
 pub mod model;
+pub mod outbound;
+pub mod playback;
 pub mod radio;
 pub mod rules;
 pub mod scanner;

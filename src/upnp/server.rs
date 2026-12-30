@@ -1,11 +1,13 @@
 use crate::browse::{browse_object, search_upnp};
 use crate::icons::render_category_icon_png;
-use crate::model::AudioFormat;
+use crate::model::{AudioFormat, Track};
+use crate::playback::{StreamFormat, StreamRequest, TrackInfo};
 use crate::rules::{evaluate_cp_overrides, is_control_point_allowed};
 use crate::state::AppState;
 use crate::transcode::{
-    EffectiveStream, encode_dff_to_dop_wav, encode_dsf_to_dop_wav, find_ffmpeg,
-    resolve_stream_mode, spawn_ffmpeg_transcode,
+    EffectiveStream, TranscodePlan, encode_dff_to_dop_wav, encode_dsf_to_dop_wav, find_ffmpeg,
+    output_format,
+    plan_transcode, resolve_stream_mode, source_format, spawn_ffmpeg_transcode,
 };
 use crate::upnp::xml::{
     CONNECTION_MANAGER_SCPD, CONTENT_DIRECTORY_SCPD, SOURCE_PROTOCOL_INFO, device_description_xml,
@@ -53,6 +55,20 @@ pub fn build_upnp_router(state: Arc<AppState>) -> Router {
         .route("/icon/cat/{slug}", get(serve_category_icon))
         .route("/icon/user/{name}", get(serve_user_icon))
         .with_state(state)
+}
+
+fn describe_stream(track: &Track, mode: EffectiveStream, plan: &TranscodePlan) -> StreamFormat {
+    let processing = match mode {
+        EffectiveStream::Direct => "direct",
+        EffectiveStream::Dop => "dop",
+        _ => "transcode",
+    };
+    StreamFormat {
+        source: source_format(track),
+        output: output_format(track, mode, plan),
+        processing,
+        gain_db: plan.gain_db.filter(|_| processing == "transcode"),
+    }
 }
 
 fn client_info(headers: &HeaderMap, extensions: &Extensions) -> (String, String) {
@@ -197,7 +213,7 @@ async fn handle_event_sub(
         resp_headers.insert("TIMEOUT", HeaderValue::from_static("Second-1800"));
         resp_headers.insert(
             header::SERVER,
-            HeaderValue::from_static("SonicUPnP/0.2 UPnP/1.0"),
+            HeaderValue::from_static("SonicUPnP/0.4 UPnP/1.0"),
         );
     } else if method.as_str().eq_ignore_ascii_case("UNSUBSCRIBE") {
         if let Some(sid) = headers.get("SID").and_then(|v| v.to_str().ok()) {
@@ -452,6 +468,19 @@ async fn serve_content(
         }
     }
 
+    let plan = plan_transcode(&track, &cfg, &cp_policy);
+    let open_stream = |mode, total: Option<u64>, start: u64, len: Option<u64>| {
+        state.shared.playback.open(StreamRequest {
+            client_ip: ip.clone(),
+            user_agent: ua.clone(),
+            track: TrackInfo::from(&track),
+            format: describe_stream(&track, mode, &plan),
+            total_bytes: total,
+            response_bytes: len,
+            range_start: start,
+        })
+    };
+
     // Native Rust DSD-over-PCM (DoP) mode for both DSF and DFF files
     if mode == EffectiveStream::Dop && track.format.is_dsd() {
         let p = PathBuf::from(&track.path);
@@ -479,17 +508,24 @@ async fn serve_content(
                 return (StatusCode::OK, resp_headers, Body::empty()).into_response();
             }
             if let Some((start, end)) = parse_range_header(&headers, total) {
-                let slice = bytes[start as usize..=end as usize].to_vec();
-                resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(slice.len() as u64));
+                let len = end - start + 1;
+                resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
                 resp_headers.insert(
                     header::CONTENT_RANGE,
                     HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap(),
                 );
-                return (StatusCode::PARTIAL_CONTENT, resp_headers, Body::from(slice))
+                let guard = open_stream(mode, Some(total), start, Some(len));
+                let mut cursor = std::io::Cursor::new(bytes);
+                cursor.set_position(start);
+                let stream = ReaderStream::with_capacity(guard.wrap(cursor.take(len)), 128 * 1024);
+                return (StatusCode::PARTIAL_CONTENT, resp_headers, Body::from_stream(stream))
                     .into_response();
             }
             resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(total));
-            return (StatusCode::OK, resp_headers, Body::from(bytes)).into_response();
+            let guard = open_stream(mode, Some(total), 0, Some(total));
+            let stream =
+                ReaderStream::with_capacity(guard.wrap(std::io::Cursor::new(bytes)), 128 * 1024);
+            return (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response();
         }
     }
 
@@ -506,12 +542,15 @@ async fn serve_content(
             if method == Method::HEAD {
                 return (StatusCode::OK, resp_headers, Body::empty()).into_response();
             }
-            if let Ok(mut child) = spawn_ffmpeg_transcode(&ffmpeg, &track, mode, &cfg, &cp_policy) {
+            if let Ok(mut child) = spawn_ffmpeg_transcode(&ffmpeg, &track, mode, &cfg, &plan) {
                 if let Some(stdout) = child.stdout.take() {
                     tokio::spawn(async move {
                         let _ = child.wait().await;
                     });
-                    let stream = ReaderStream::with_capacity(stdout, 64 * 1024);
+                    let stream = ReaderStream::with_capacity(
+                        open_stream(mode, None, 0, None).wrap(stdout),
+                        64 * 1024,
+                    );
                     return (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response();
                 }
             }
@@ -551,14 +590,15 @@ async fn serve_content(
             header::CONTENT_RANGE,
             HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")).unwrap(),
         );
-        let limited = file.take(len);
-        let stream = ReaderStream::with_capacity(limited, 128 * 1024);
+        let guard = open_stream(EffectiveStream::Direct, Some(total_len), start, Some(len));
+        let stream = ReaderStream::with_capacity(guard.wrap(file.take(len)), 128 * 1024);
         return (StatusCode::PARTIAL_CONTENT, resp_headers, Body::from_stream(stream))
             .into_response();
     }
 
     resp_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(total_len));
-    let stream = ReaderStream::with_capacity(file, 128 * 1024);
+    let guard = open_stream(EffectiveStream::Direct, Some(total_len), 0, Some(total_len));
+    let stream = ReaderStream::with_capacity(guard.wrap(file), 128 * 1024);
     (StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response()
 }
 

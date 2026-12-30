@@ -16,7 +16,7 @@ DIST_DIR = ROOT / "dist"
 BINARY = ROOT / "target" / "x86_64-unknown-linux-musl" / "release" / "sonic-upnp"
 
 QPKG_NAME = "SonicUPnP"
-QPKG_VER = "0.3.0"
+QPKG_VER = "0.4.0"
 
 
 def make_gif_icon(size: int, grayscale: bool = False) -> bytes:

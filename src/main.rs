@@ -1,6 +1,7 @@
 use anyhow::Result;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sonic_upnp::config::ConfigPaths;
+use sonic_upnp::integrations::run_integrations;
 use sonic_upnp::state::AppState;
 use sonic_upnp::upnp::server::build_upnp_router;
 use sonic_upnp::upnp::ssdp::run_ssdp;
@@ -68,6 +69,7 @@ async fn main() -> Result<()> {
     // Periodic rescan loop + optional filesystem watcher
     spawn_folder_watcher(state.clone(), shutdown_rx.clone());
     spawn_periodic_rescan(state.clone(), shutdown_rx.clone());
+    tokio::spawn(run_integrations(state.clone(), shutdown_rx.clone()));
 
     // Start SSDP discovery responder
     {
@@ -107,7 +109,7 @@ async fn main() -> Result<()> {
     for inst in sub_instances.into_iter().filter(|i| i.enabled) {
         let sub_dir = data_dir.join(format!("instance-{}", inst.id));
         let sub_paths = ConfigPaths::from_data_dir(sub_dir);
-        if let Ok(sub_state) = AppState::initialize(sub_paths) {
+        if let Ok(sub_state) = AppState::initialize_with(sub_paths, state.shared.clone()) {
             {
                 let mut scfg = sub_state.config.write().unwrap();
                 scfg.friendly_name = inst.name.clone();

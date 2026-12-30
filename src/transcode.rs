@@ -2,6 +2,7 @@ use crate::config::{AppConfig, ReplayGainMode, StreamMode};
 use crate::model::{AudioFormat, Track};
 use crate::rules::ControlPointPolicy;
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -195,13 +196,116 @@ pub fn find_ffprobe(cfg: &AppConfig) -> Option<String> {
     None
 }
 
+/// Technical description of an audio stream, shown in the live stream inspector.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OutputFormat {
+    pub codec: String,
+    /// Unknown for lossy codecs and where FFmpeg picks the depth itself.
+    pub bits: Option<u16>,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// The DSP decisions for one transcode. FFmpeg arguments and the inspector both derive from this,
+/// so what the UI reports is what was actually requested.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscodePlan {
+    pub gain_db: Option<f32>,
+    pub downmix_to: Option<u16>,
+    pub resample_to: Option<u32>,
+    pub pcm_bits: u16,
+}
+
+pub fn plan_transcode(track: &Track, cfg: &AppConfig, cp: &ControlPointPolicy) -> TranscodePlan {
+    let gain = match cfg.replaygain_mode {
+        ReplayGainMode::Off => None,
+        ReplayGainMode::Track => Some(track.replaygain_track_gain.or(track.replaygain_album_gain)),
+        ReplayGainMode::Album => Some(track.replaygain_album_gain.or(track.replaygain_track_gain)),
+    };
+    let gain_db = gain
+        .map(|g| match g {
+            Some(g) => g + cfg.replaygain_active_db,
+            None => cfg.replaygain_inactive_db,
+        })
+        .filter(|db| db.abs() > 0.01);
+
+    let configured_single = cp
+        .format_overrides
+        .get(track.format.ext())
+        .or_else(|| cfg.stream_formats.get(track.format.ext()))
+        .is_some_and(|m| *m == StreamMode::AsIsSingle);
+
+    let max_ch = cp.max_channels.unwrap_or(cfg.max_channels);
+    let max_freq = cp.max_frequency.unwrap_or(cfg.max_frequency);
+    let max_bits = cp.max_bits.unwrap_or(cfg.max_bits);
+
+    let downmix = (max_ch > 0 && track.channels > max_ch) || (configured_single && track.channels > 2);
+    let pcm_bits = if max_bits > 0 && track.bits_per_sample > max_bits {
+        max_bits
+    } else if (cfg.replaygain_mode != ReplayGainMode::Off && cfg.replaygain_24bit)
+        || track.bits_per_sample >= 24
+    {
+        24
+    } else {
+        16
+    };
+
+    TranscodePlan {
+        gain_db,
+        downmix_to: downmix.then_some(if max_ch > 0 { max_ch } else { 2 }),
+        resample_to: (max_freq > 0 && track.sample_rate > max_freq).then_some(max_freq),
+        pcm_bits: if pcm_bits >= 24 { 24 } else { 16 },
+    }
+}
+
+pub fn source_format(track: &Track) -> OutputFormat {
+    OutputFormat {
+        codec: track.format.display_type().to_string(),
+        bits: (track.bits_per_sample > 0).then_some(track.bits_per_sample),
+        sample_rate: track.sample_rate,
+        channels: track.channels,
+    }
+}
+
+pub fn output_format(track: &Track, mode: EffectiveStream, plan: &TranscodePlan) -> OutputFormat {
+    if mode == EffectiveStream::Direct {
+        return source_format(track);
+    }
+    if mode == EffectiveStream::Dop {
+        return OutputFormat {
+            codec: "DoP (WAV)".to_string(),
+            bits: Some(24),
+            sample_rate: track.sample_rate / 16,
+            channels: track.channels,
+        };
+    }
+    // FFmpeg decodes DSD to PCM at one eighth of the DSD bit rate.
+    let decoded_rate = if track.format.is_dsd() {
+        track.sample_rate / 8
+    } else {
+        track.sample_rate
+    };
+    let (codec, bits) = match mode {
+        EffectiveStream::Lpcm => ("LPCM", Some(16)),
+        EffectiveStream::Mp3 => ("MP3", None),
+        EffectiveStream::Flac => ("FLAC", None),
+        _ => ("WAV", Some(plan.pcm_bits)),
+    };
+    OutputFormat {
+        codec: codec.to_string(),
+        bits,
+        sample_rate: plan.resample_to.unwrap_or(decoded_rate),
+        channels: plan.downmix_to.unwrap_or(track.channels),
+    }
+}
+
 /// Spawn an FFmpeg streaming transcode process writing directly to stdout (zero temp files).
 pub fn spawn_ffmpeg_transcode(
     ffmpeg_bin: &str,
     track: &Track,
     mode: EffectiveStream,
     cfg: &AppConfig,
-    cp: &ControlPointPolicy,
+    plan: &TranscodePlan,
 ) -> Result<tokio::process::Child> {
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.arg("-hide_banner")
@@ -211,60 +315,19 @@ pub fn spawn_ffmpeg_transcode(
         .arg(&track.path)
         .arg("-vn");
 
-    let mut filters: Vec<String> = Vec::new();
-    if cfg.replaygain_mode != ReplayGainMode::Off {
-        let gain = match cfg.replaygain_mode {
-            ReplayGainMode::Track => track.replaygain_track_gain.or(track.replaygain_album_gain),
-            ReplayGainMode::Album => track.replaygain_album_gain.or(track.replaygain_track_gain),
-            ReplayGainMode::Off => None,
-        };
-        let total_db = match gain {
-            Some(g) => g + cfg.replaygain_active_db,
-            None => cfg.replaygain_inactive_db,
-        };
-        if total_db.abs() > 0.01 {
-            filters.push(format!("volume={total_db:.2}dB"));
-        }
+    if let Some(db) = plan.gain_db {
+        cmd.arg("-af").arg(format!("volume={db:.2}dB"));
     }
-    if !filters.is_empty() {
-        cmd.arg("-af").arg(filters.join(","));
-    }
-
-    let configured_single = cp
-        .format_overrides
-        .get(track.format.ext())
-        .copied()
-        .or_else(|| cfg.stream_formats.get(track.format.ext()).copied())
-        .map(|m| m == StreamMode::AsIsSingle)
-        .unwrap_or(false);
-
-    let eff_max_ch = cp.max_channels.unwrap_or(cfg.max_channels);
-    let eff_max_freq = cp.max_frequency.unwrap_or(cfg.max_frequency);
-    let eff_max_bits = cp.max_bits.unwrap_or(cfg.max_bits);
-
-    if (eff_max_ch > 0 && track.channels > eff_max_ch)
-        || (configured_single && track.channels > 2)
-    {
-        let ch = if eff_max_ch > 0 { eff_max_ch } else { 2 };
+    if let Some(ch) = plan.downmix_to {
         cmd.arg("-ac").arg(ch.to_string());
     }
-    if eff_max_freq > 0 && track.sample_rate > eff_max_freq {
-        cmd.arg("-ar").arg(eff_max_freq.to_string());
+    if let Some(rate) = plan.resample_to {
+        cmd.arg("-ar").arg(rate.to_string());
     }
-
-    let target_bits = if eff_max_bits > 0 && track.bits_per_sample > eff_max_bits {
-        eff_max_bits
-    } else if cfg.replaygain_mode != ReplayGainMode::Off && cfg.replaygain_24bit {
-        24
-    } else if track.bits_per_sample >= 24 {
-        24
-    } else {
-        16
-    };
 
     match mode {
         EffectiveStream::Wav => {
-            let codec = if target_bits >= 24 { "pcm_s24le" } else { "pcm_s16le" };
+            let codec = if plan.pcm_bits >= 24 { "pcm_s24le" } else { "pcm_s16le" };
             cmd.args(["-c:a", codec, "-f", "wav", "pipe:1"]);
         }
         EffectiveStream::Lpcm => {

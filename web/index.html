@@ -45,6 +45,8 @@
       <button type="button" class="tab" data-tab="indexing">Indexing &amp; display</button>
       <button type="button" class="tab" data-tab="radio">Internet radio</button>
       <button type="button" class="tab" data-tab="rules">Rules &amp; control points</button>
+      <button type="button" class="tab" data-tab="health">Library health</button>
+      <button type="button" class="tab" data-tab="integrations">Integrations</button>
       <button type="button" class="tab" data-tab="system">System</button>
     </nav>
 
@@ -60,6 +62,24 @@
           <div class="stat"><span class="stat-label">Artwork cached</span><strong id="st-art" class="num">0</strong></div>
           <div class="stat"><span class="stat-label">Library size</span><strong id="st-size" class="num">0 B</strong></div>
           <div class="stat"><span class="stat-label">Last scan</span><strong id="st-scan-ms" class="num">—</strong></div>
+        </div>
+
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2>Now playing</h2>
+              <p class="muted small">Based on what each client requests. Pausing on the player is not visible to the server.</p>
+            </div>
+            <span id="np-observed" class="muted small"></span>
+          </div>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Now playing">
+            <table class="data-table">
+              <thead><tr><th>Client</th><th>Track</th><th>Audio</th><th>State</th><th class="num">Elapsed</th><th class="num">Sent</th></tr></thead>
+              <tbody id="np-tbody">
+                <tr><td colspan="6" class="muted">Loading…</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
         <div class="two-col">
@@ -538,6 +558,84 @@
         </div>
       </section>
 
+      <!-- LIBRARY HEALTH -->
+      <section id="tab-health" class="panel hidden">
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2>Library health</h2>
+              <p id="health-summary" class="muted small" role="status">Not checked yet.</p>
+            </div>
+            <button id="btn-health-refresh" type="button" class="btn btn-secondary">Check again</button>
+          </div>
+          <p class="muted small">This check only reads the index. Fix tags in your tag editor, then rescan.</p>
+          <div id="health-list" class="health-list"></div>
+        </div>
+      </section>
+
+      <!-- INTEGRATIONS -->
+      <section id="tab-integrations" class="panel hidden">
+        <div class="two-col">
+          <div class="block">
+            <div class="block-head"><h2>ListenBrainz</h2><span id="lb-state" class="muted small"></span></div>
+            <form id="lb-form" class="form-stack">
+              <label class="check"><input id="lb-enabled" type="checkbox"> Submit listens to ListenBrainz</label>
+              <label class="field">
+                <span>User token</span>
+                <input id="lb-token" type="password" autocomplete="off" aria-describedby="lb-token-help">
+              </label>
+              <p id="lb-token-help" class="muted small">Find it on your ListenBrainz settings page. Leave blank to keep the saved token.</p>
+              <label class="field">
+                <span>Server</span>
+                <input id="lb-url" type="text" spellcheck="false" aria-describedby="lb-url-help">
+              </label>
+              <p id="lb-url-help" class="muted small">Changing the server removes the saved token.</p>
+              <p id="lb-result" class="small" role="status"></p>
+              <div class="row-end">
+                <button id="lb-clear" type="button" class="btn btn-quiet">Remove token</button>
+                <button type="submit" class="btn btn-primary">Save ListenBrainz</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><h2>Last.fm</h2><span id="lfm-state" class="muted small"></span></div>
+            <form id="lfm-form" class="form-stack">
+              <label class="check"><input id="lfm-enabled" type="checkbox"> Submit listens to Last.fm</label>
+              <div class="grid-2">
+                <label class="field"><span>API key</span><input id="lfm-key" type="password" autocomplete="off" aria-describedby="lfm-help"></label>
+                <label class="field"><span>Shared secret</span><input id="lfm-secret" type="password" autocomplete="off" aria-describedby="lfm-help"></label>
+              </div>
+              <p id="lfm-help" class="muted small">Create an API account at last.fm/api. Leave both blank to keep the saved values; new values require connecting again.</p>
+              <p id="lfm-result" class="small" role="status"></p>
+              <p id="lfm-auth" class="small hidden">
+                1. <a id="lfm-auth-link" target="_blank" rel="noopener noreferrer">Approve access on Last.fm</a>
+                &nbsp; 2. <button id="lfm-finish" type="button" class="btn btn-secondary btn-sm">Finish connecting</button>
+              </p>
+              <div class="row-end">
+                <button id="lfm-connect" type="button" class="btn btn-secondary">Connect account</button>
+                <button type="submit" class="btn btn-primary">Save Last.fm</button>
+              </div>
+            </form>
+          </div>
+        </div>
+        <p class="muted small">A track counts as listened after half its length or 4 minutes, whichever comes first. Tracks of 30 seconds or less are never submitted. If a service is unreachable, listens wait here and are sent later.</p>
+
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2>Webhooks</h2>
+              <p class="muted small">Sends a JSON POST for each selected event, for example to a Home Assistant webhook trigger.</p>
+            </div>
+            <div class="btn-group">
+              <button id="wh-add" type="button" class="btn btn-secondary">Add webhook</button>
+              <button id="wh-save" type="button" class="btn btn-primary">Save webhooks</button>
+            </div>
+          </div>
+          <div id="wh-list" class="webhook-list"></div>
+        </div>
+      </section>
+
       <!-- SYSTEM -->
       <section id="tab-system" class="panel hidden">
         <div class="two-col">
@@ -566,6 +664,7 @@
         <div class="two-col">
           <div class="block">
             <div class="block-head"><h2>Configuration backup &amp; restore</h2></div>
+            <p class="muted small">The backup leaves out the PIN, API keys, scrobbling accounts and webhooks. Restoring keeps the ones on this server.</p>
             <div class="btn-group">
               <a href="/api/backup/export" class="btn btn-secondary">Download backup JSON</a>
               <label class="btn btn-secondary file-btn">
@@ -585,6 +684,25 @@
               <div class="row-end"><button type="submit" class="btn btn-secondary">Update PIN</button></div>
             </form>
           </div>
+        </div>
+
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2>API keys</h2>
+              <p class="muted small">For scripts and automations: send <code class="inline">Authorization: Bearer &lt;key&gt;</code>. Keys cannot change the PIN or manage keys.</p>
+            </div>
+          </div>
+          <p id="keys-pin-note" class="notice hidden">No PIN is set, so the API is open to everyone on your network with or without a key. Set a PIN to require one.</p>
+          <div id="key-created" class="notice hidden" role="status">
+            <p>Copy this key now. It is not shown again.</p>
+            <code id="key-value"></code>
+          </div>
+          <ul id="keys-list" class="folder-list"></ul>
+          <form id="key-form" class="inline-add">
+            <input id="key-name" type="text" maxlength="60" placeholder="Home Assistant" aria-label="New API key name" required>
+            <button type="submit" class="btn btn-secondary">Create key</button>
+          </form>
         </div>
 
         <div class="block">

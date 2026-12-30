@@ -1,5 +1,6 @@
 use crate::browse::{parse_browse_tree, serialize_browse_tree};
 use crate::config::{AppConfig, ConfigPaths, DEFAULT_BROWSE_TREE_TEXT};
+use crate::integrations::Shared;
 use crate::index::{LibraryIndex, LivePlayCounters};
 use crate::model::{BrowseTreeNode, ControlPointRecord, ScanStatus};
 use crate::radio::{RadioStation, fetch_radio_browser_top, fetch_tunein_presets};
@@ -40,11 +41,17 @@ pub struct AppState {
     pub watch_reload_tx: tokio::sync::watch::Sender<u64>,
     pub scan_lock: tokio::sync::Mutex<()>,
     pub started_at: String,
+    /// Playback tracking and integrations, common to all instances in this process.
+    pub shared: Arc<Shared>,
     pub lan_ip: String,
 }
 
 impl AppState {
     pub fn initialize(paths: ConfigPaths) -> Result<Arc<Self>> {
+        Self::initialize_with(paths, Arc::default())
+    }
+
+    pub fn initialize_with(paths: ConfigPaths, shared: Arc<Shared>) -> Result<Arc<Self>> {
         paths.ensure_dirs()?;
         let cfg = paths.load_config()?;
         let tree_raw = paths.load_browse_tree_text()?;
@@ -82,6 +89,7 @@ impl AppState {
             watch_reload_tx: tokio::sync::watch::channel(0u64).0,
             scan_lock: tokio::sync::Mutex::new(()),
             started_at: Utc::now().to_rfc3339(),
+            shared,
             lan_ip,
         }))
     }
@@ -117,6 +125,18 @@ impl AppState {
                     out.cached_count,
                     out.errors.len()
                 );
+                self.shared.emit(
+                    "scan.completed",
+                    serde_json::json!({
+                        "mode": if full_rescan { "full" } else { "incremental" },
+                        "tracks": new_idx.stats.tracks,
+                        "albums": new_idx.stats.albums,
+                        "scanned": out.scanned_count,
+                        "cached": out.cached_count,
+                        "errors": out.errors.len(),
+                        "duration_ms": out.duration_ms,
+                    }),
+                );
                 self.index.store(Arc::new(new_idx));
                 *self.indexing_errors.write().unwrap() = out.errors;
                 // Push GENA SystemUpdateID NOTIFY to active UPnP subscribers
@@ -128,6 +148,8 @@ impl AppState {
             }
             Err(e) => {
                 error!("Scan failed: {e:#}");
+                self.shared
+                    .emit("scan.failed", serde_json::json!({ "error": e.to_string() }));
                 let mut st = self.scan_status.lock().unwrap();
                 st.scanning = false;
                 st.last_error = Some(e.to_string());
@@ -232,6 +254,16 @@ impl AppState {
         if let Ok((cnt, ts)) = self.store.record_play(path, now) {
             self.play_counters.record(track_id, cnt, ts);
         }
+    }
+
+    /// Change the config and persist it; the live config is untouched if saving fails.
+    pub fn update_config(&self, change: impl FnOnce(&mut AppConfig)) -> Result<()> {
+        let mut cfg = self.config.write().unwrap();
+        let mut next = cfg.clone();
+        change(&mut next);
+        self.paths.save_config(&next)?;
+        *cfg = next;
+        Ok(())
     }
 
     pub fn update_browse_tree_text(&self, text: &str) -> Result<()> {

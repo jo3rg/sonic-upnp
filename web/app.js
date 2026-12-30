@@ -22,6 +22,7 @@
   let gFsTarget = "media";
   let gFsCurrentPath = "/share";
   let gConfirmAction = null;
+  let gPollTimer = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -82,8 +83,363 @@
       if (target === "system") {
         loadErrors();
         loadImages();
+        loadKeys();
+      } else if (target === "health") {
+        loadHealth();
+      } else if (target === "integrations") {
+        loadIntegrations();
+      } else if (target === "overview") {
+        refreshStreams();
       }
     });
+  });
+
+  function el(tag, props = {}, ...children) {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...children);
+    return node;
+  }
+
+  function formatTime(ms) {
+    const s = Math.floor(ms / 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return s >= 3600
+      ? `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`
+      : `${Math.floor(s / 60)}:${pad(s % 60)}`;
+  }
+
+  const postJson = (url, body) => api(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  // Now playing
+  const STREAM_STATES = {
+    streaming: "Streaming",
+    sent: "Fully sent to client",
+    closed: "Client disconnected",
+    preloading: "Preloading next track",
+  };
+
+  function describeAudio(f) {
+    const parts = [f.codec];
+    if (f.bits) parts.push(`${f.bits}-bit`);
+    if (f.sample_rate >= 1000000) parts.push(`${(f.sample_rate / 1000000).toFixed(1)} MHz`);
+    else if (f.sample_rate) parts.push(`${f.sample_rate / 1000} kHz`);
+    if (f.channels) parts.push(`${f.channels} ch`);
+    return parts.join(" · ");
+  }
+
+  function describeProcessing(f) {
+    if (f.processing === "direct") return "Direct, unmodified file";
+    if (f.processing === "dop") return `DSD over PCM → ${describeAudio(f.output)}`;
+    const gain = f.gain_db == null ? "" : `, gain ${f.gain_db > 0 ? "+" : ""}${f.gain_db.toFixed(1)} dB`;
+    return `Transcoded → ${describeAudio(f.output)}${gain}`;
+  }
+
+  async function refreshStreams() {
+    if ($("tab-overview").classList.contains("hidden")) return;
+    try {
+      const { sessions } = await api("/api/streams");
+      const rows = sessions.map((s) => {
+        const sub = (text) => el("span", { className: "cell-sub", textContent: text });
+        const sent = s.total_bytes
+          ? `${formatBytes(s.bytes_sent)} of ${formatBytes(s.total_bytes)}`
+          : formatBytes(s.bytes_sent);
+        const preloading = s.state === "preloading";
+        return el("tr", {},
+          el("td", {}, el("span", { className: "mono", textContent: s.client_ip }), sub(s.user_agent || "(no User-Agent)")),
+          el("td", {}, s.track.title, sub(`${s.track.artist} – ${s.track.album}`)),
+          el("td", {}, describeAudio(s.format.source), sub(describeProcessing(s.format))),
+          el("td", {}, STREAM_STATES[s.state] || s.state, ...(s.listened ? [sub("Counted as listened")] : [])),
+          el("td", { className: "num", textContent: preloading ? "—" : `${formatTime(Math.min(s.elapsed_ms, s.track.duration_ms || s.elapsed_ms))} / ${formatTime(s.track.duration_ms)}` }),
+          el("td", { className: "num", textContent: sent }));
+      });
+      if (!rows.length) {
+        rows.push(el("tr", {}, el("td", { colSpan: 6, className: "muted", textContent: "Nothing is playing. Tracks appear here when a client starts streaming." })));
+      }
+      $("np-tbody").replaceChildren(...rows);
+      $("np-observed").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+      $("np-observed").classList.remove("text-err");
+    } catch (_) {
+      $("np-observed").textContent = "Could not refresh. Showing the last known state.";
+      $("np-observed").classList.add("text-err");
+    }
+  }
+
+  // Library health
+  const HEALTH_LABELS = {
+    missing_art: ["Missing cover art", "Albums with tracks that have no embedded or folder image"],
+    album_artist_mismatch: ["Inconsistent album artist", "One album in one folder, but tagged with different album artists"],
+    split_album: ["Split albums", "Same album spelled differently, so it shows up more than once"],
+    missing_year: ["Missing year", "Albums with tracks that have no year tag"],
+    missing_genre: ["Missing genre", "Albums with tracks that have no genre tag"],
+    duplicate_track: ["Possible duplicates", "Same artist, album, title and length in more than one file"],
+  };
+
+  async function loadHealth() {
+    const btn = $("btn-health-refresh");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    $("health-summary").textContent = "Checking the library…";
+    try {
+      const { report, unreadable_files: unreadable, generated_at: at } = await api("/api/health");
+      const findings = report.categories.reduce((n, c) => n + c.count, 0);
+      const files = unreadable ? ` ${unreadable} unreadable files are listed under System → Indexing errors.` : "";
+      $("health-summary").textContent = report.tracks === 0
+        ? "No tracks are indexed yet. Add a music folder first."
+        : `${findings.toLocaleString()} findings in ${report.albums.toLocaleString()} albums and ${report.tracks.toLocaleString()} tracks, checked ${new Date(at).toLocaleTimeString()}.${files}`;
+      $("health-list").replaceChildren(...report.categories.map((c) => {
+        const [title, help] = HEALTH_LABELS[c.id] || [c.id, ""];
+        const head = el("summary", {},
+          el("strong", { textContent: `${title}: ` }),
+          el("span", { className: "num", textContent: c.count ? c.count.toLocaleString() : "none" }),
+          el("span", { className: "cell-sub", textContent: help }));
+        const items = c.items.map((i) => el("li", {},
+          i.title, el("span", { className: "cell-sub", textContent: i.detail }),
+          ...i.paths.map((p) => el("code", { textContent: p }))));
+        if (c.count > c.items.length) {
+          items.push(el("li", { className: "muted", textContent: `Showing the first ${c.items.length} of ${c.count.toLocaleString()}.` }));
+        }
+        if (!items.length) items.push(el("li", { className: "muted", textContent: "Nothing found." }));
+        return el("details", {}, head, el("ul", {}, ...items));
+      }));
+    } catch (e) {
+      $("health-summary").textContent = `The check failed: ${e.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  $("btn-health-refresh").addEventListener("click", loadHealth);
+
+  // Integrations
+  let gWebhooks = [];
+  let gWebhookEvents = [];
+  const WEBHOOK_EVENT_LABELS = {
+    "playback.started": "Playback started",
+    "playback.listened": "Track listened",
+    "scan.completed": "Scan completed",
+    "scan.failed": "Scan failed",
+  };
+
+  function showResult(node, result) {
+    node.textContent = result ? `${result.message} (${new Date(result.at).toLocaleString()})` : "";
+    node.className = "small " + (result ? (result.ok ? "text-ok" : "text-err") : "");
+  }
+
+  function renderScrobblers(data) {
+    const waiting = (n) => (n ? ` · ${n} waiting to be sent` : "");
+    const lb = data.listenbrainz;
+    $("lb-enabled").checked = lb.enabled;
+    $("lb-url").value = lb.url;
+    $("lb-token").value = "";
+    $("lb-token").placeholder = lb.token_set ? "Saved" : "";
+    $("lb-clear").disabled = !lb.token_set;
+    $("lb-state").textContent = (lb.token_set ? "Token saved" : "No token") + waiting(lb.queued);
+    showResult($("lb-result"), lb.last_result);
+
+    const fm = data.lastfm;
+    $("lfm-enabled").checked = fm.enabled;
+    $("lfm-key").value = "";
+    $("lfm-secret").value = "";
+    $("lfm-key").placeholder = $("lfm-secret").placeholder = fm.credentials_set ? "Saved" : "";
+    $("lfm-connect").disabled = !fm.credentials_set;
+    $("lfm-connect").textContent = fm.username != null ? "Reconnect account" : "Connect account";
+    $("lfm-state").textContent = (fm.username != null ? `Connected as ${fm.username}` : "Not connected") + waiting(fm.queued);
+    showResult($("lfm-result"), fm.last_result);
+  }
+
+  async function loadIntegrations() {
+    try {
+      const data = await api("/api/integrations");
+      renderScrobblers(data);
+      gWebhookEvents = data.webhook_events;
+      gWebhooks = data.webhooks;
+      renderWebhooks();
+    } catch (e) {
+      showBanner(`Could not load integrations: ${e.message}`, "err");
+    }
+  }
+
+  $("lb-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const body = { listenbrainz_enabled: $("lb-enabled").checked, listenbrainz_url: $("lb-url").value };
+    const token = $("lb-token").value.trim();
+    if (token) body.listenbrainz_token = token;
+    try {
+      const data = await postJson("/api/integrations", body);
+      renderScrobblers(data);
+      if (!data.listenbrainz.token_set) {
+        showBanner("ListenBrainz settings saved. Enter a user token to submit listens.", "ok");
+        return;
+      }
+      const who = await api("/api/integrations/listenbrainz/verify", { method: "POST" });
+      showBanner(`ListenBrainz settings saved. The token belongs to ${who.username}.`, "ok");
+    } catch (e) {
+      showBanner(`ListenBrainz: ${e.message}`, "err");
+    }
+  });
+
+  $("lb-clear").addEventListener("click", () => {
+    openConfirm("Remove ListenBrainz token?", "Listens are no longer submitted until you enter a token again.", async () => {
+      renderScrobblers(await postJson("/api/integrations", { listenbrainz_token: "", listenbrainz_enabled: false }));
+      showBanner("ListenBrainz token removed.", "ok");
+    });
+  });
+
+  $("lfm-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const body = { lastfm_enabled: $("lfm-enabled").checked };
+    const key = $("lfm-key").value.trim();
+    const secret = $("lfm-secret").value.trim();
+    if (!!key !== !!secret) {
+      showBanner("Last.fm: enter both the API key and the shared secret.", "err");
+      return;
+    }
+    if (key) Object.assign(body, { lastfm_api_key: key, lastfm_shared_secret: secret });
+    try {
+      const data = await postJson("/api/integrations", body);
+      renderScrobblers(data);
+      showBanner(data.lastfm.username != null
+        ? "Last.fm settings saved."
+        : "Last.fm settings saved. Connect your account to submit listens.", "ok");
+    } catch (e) {
+      showBanner(`Last.fm: ${e.message}`, "err");
+    }
+  });
+
+  $("lfm-connect").addEventListener("click", async () => {
+    try {
+      const { auth_url: url } = await api("/api/integrations/lastfm/start", { method: "POST" });
+      $("lfm-auth-link").href = url;
+      $("lfm-auth").classList.remove("hidden");
+      $("lfm-auth-link").focus();
+    } catch (e) {
+      showBanner(e.message, "err");
+    }
+  });
+
+  $("lfm-finish").addEventListener("click", async () => {
+    try {
+      const data = await api("/api/integrations/lastfm/finish", { method: "POST" });
+      renderScrobblers(data);
+      $("lfm-auth").classList.add("hidden");
+      showBanner(`Last.fm account ${data.lastfm.username} connected.`, "ok");
+    } catch (e) {
+      showBanner(`${e.message}. Approve access on Last.fm first, then finish connecting.`, "err");
+    }
+  });
+
+  function renderWebhooks() {
+    const checkbox = (label, checked, onChange) => {
+      const cb = el("input", { type: "checkbox", checked });
+      cb.addEventListener("change", () => onChange(cb.checked));
+      return el("label", { className: "check" }, cb, label);
+    };
+    const field = (label, value, placeholder, onInput) => {
+      const input = el("input", { type: "text", value, placeholder, spellcheck: false });
+      input.addEventListener("input", () => onInput(input.value));
+      return el("label", { className: "field" }, el("span", { textContent: label }), input);
+    };
+    const nodes = gWebhooks.map((hook, idx) => {
+      const result = el("span", { role: "status" });
+      showResult(result, hook.last_delivery);
+      if (hook.last_delivery) result.textContent = `Last delivery: ${result.textContent}`;
+      const test = el("button", { type: "button", className: "btn btn-secondary btn-sm", textContent: "Send test" });
+      test.addEventListener("click", async () => {
+        test.disabled = true;
+        result.className = "small muted";
+        result.textContent = "Sending test…";
+        try {
+          const r = await postJson("/api/integrations/webhooks/test", { url: hook.url });
+          result.className = "small text-ok";
+          result.textContent = `Test delivered: ${r.message}`;
+        } catch (e) {
+          result.className = "small text-err";
+          result.textContent = `Test failed: ${e.message}`;
+        } finally {
+          test.disabled = false;
+        }
+      });
+      const remove = el("button", { type: "button", className: "btn btn-quiet btn-sm", textContent: "Remove" });
+      remove.addEventListener("click", () => {
+        gWebhooks.splice(idx, 1);
+        renderWebhooks();
+        showBanner("Webhook removed from the list. Save webhooks to apply.", "ok");
+      });
+      return el("div", { className: "webhook" },
+        el("div", { className: "webhook-fields" },
+          field("Name", hook.name, "Home Assistant", (v) => { hook.name = v; }),
+          field("URL", hook.url, "http://homeassistant.local:8123/api/webhook/…", (v) => { hook.url = v; })),
+        el("div", { className: "webhook-options" },
+          checkbox("Enabled", hook.enabled, (v) => { hook.enabled = v; }),
+          ...gWebhookEvents.map((name) => checkbox(WEBHOOK_EVENT_LABELS[name] || name, hook.events.includes(name), (on) => {
+            hook.events = on ? [...hook.events, name] : hook.events.filter((x) => x !== name);
+          }))),
+        el("div", { className: "webhook-options" }, test, remove, result));
+    });
+    if (!nodes.length) nodes.push(el("p", { className: "muted small", textContent: "No webhooks configured." }));
+    $("wh-list").replaceChildren(...nodes);
+  }
+
+  $("wh-add").addEventListener("click", () => {
+    gWebhooks.push({ name: "", url: "", enabled: true, events: ["playback.started"] });
+    renderWebhooks();
+    $("wh-list").lastElementChild.querySelector("input").focus();
+  });
+
+  $("wh-save").addEventListener("click", async () => {
+    try {
+      const webhooks = gWebhooks.map(({ name, url, enabled, events }) => ({ name, url, enabled, events }));
+      const data = await postJson("/api/integrations", { webhooks });
+      gWebhooks = data.webhooks;
+      renderWebhooks();
+      showBanner("Webhooks saved.", "ok");
+    } catch (e) {
+      showBanner(e.message, "err");
+    }
+  });
+
+  // API keys
+  function renderKeys(data) {
+    $("keys-pin-note").classList.toggle("hidden", data.pin_enabled);
+    const items = data.keys.map((k) => {
+      const revoke = el("button", { type: "button", className: "btn btn-quiet btn-sm", textContent: "Revoke" });
+      revoke.addEventListener("click", () => openConfirm(
+        `Revoke API key “${k.name}”?`,
+        "Scripts using this key lose access immediately. This cannot be undone.",
+        async () => {
+          renderKeys(await api("/api/keys/" + encodeURIComponent(k.id), { method: "DELETE" }));
+          $("key-created").classList.add("hidden");
+          showBanner(`API key “${k.name}” revoked.`, "ok");
+        }));
+      return el("li", { className: "folder-item" },
+        el("span", {}, k.name, el("span", { className: "cell-sub", textContent: `${k.prefix}… · created ${new Date(k.created_at).toLocaleDateString()}` })),
+        revoke);
+    });
+    if (!items.length) items.push(el("li", { className: "muted small", textContent: "No API keys." }));
+    $("keys-list").replaceChildren(...items);
+  }
+
+  async function loadKeys() {
+    $("key-created").classList.add("hidden");
+    $("key-value").textContent = "";
+    try { renderKeys(await api("/api/keys")); } catch (e) { showBanner(`Could not load API keys: ${e.message}`, "err"); }
+  }
+
+  $("key-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try {
+      const data = await postJson("/api/keys", { name: $("key-name").value });
+      renderKeys(data);
+      $("key-name").value = "";
+      $("key-value").textContent = data.key;
+      $("key-created").classList.remove("hidden");
+    } catch (e) {
+      showBanner(e.message, "err");
+    }
   });
 
   // Live Status Polling (never overwrites forms or clears banners)
@@ -1073,8 +1429,9 @@
       $("pin-login-input").focus();
       return;
     }
-    await Promise.all([loadConfig(), loadBrowseTree(), refreshStatus()]);
-    setInterval(refreshStatus, 4000);
+    await Promise.all([loadConfig(), loadBrowseTree(), refreshStatus(), refreshStreams()]);
+    clearInterval(gPollTimer);
+    gPollTimer = setInterval(() => { refreshStatus(); refreshStreams(); }, 4000);
   }
 
   boot();

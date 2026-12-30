@@ -32,6 +32,16 @@ The browse tree is plain text: one path per line, levels separated by backslashe
 - **Decision:** UPnP port `26126` and web port `45538`, both configurable in the Web UI and `config.toml`.
 - **Consequences:** Runs next to other media servers without configuration.
 
+### ADR-004: Infer Listening from Delivery, Not Requests
+- **Context:** Renderers preload the next track, reconnect with `Range`, and abort on skip. Counting requests would scrobble tracks nobody heard.
+- **Decision:** `PlaybackTracker` keeps one current and one preloading session per client IP. A listen needs both elapsed time and delivered bytes to pass the threshold. Response bodies are wrapped in a counting reader whose drop ends the stream.
+- **Consequences:** One relaxed atomic add per 64–128 KiB chunk. Two players behind one IP share a session. Pauses after full buffering cannot be detected.
+
+### ADR-005: System `curl` for Outbound HTTPS
+- **Context:** Scrobbling needs TLS; a Rust TLS stack adds crates, binary size and a CA bundle to maintain.
+- **Decision:** Plain HTTP uses a Tokio socket. HTTPS runs the QTS `curl`, configured through stdin so tokens never appear in the process list. Redirects are not followed.
+- **Consequences:** No new crates. HTTPS integrations fail with a clear message where `curl` is missing.
+
 ---
 
 ## 3. Module Decomposition
@@ -44,6 +54,11 @@ The browse tree is plain text: one path per line, levels separated by backslashe
 | `src/scanner.rs` | Parallel Rayon `lofty` + DSD (`DSF`/`DFF`) scanner, folder/embedded art extraction, M3U/PLS playlists, normalization, watcher |
 | `src/index.rs` | `LibraryIndex` + `ArcSwap` holder, sort/normalization tables, fast UPnP `Search` |
 | `src/browse.rs` | Browse tree parser/serializer & container/item evaluator (A–Z, Dynamic Browsing, smart playlists, folder tree) |
+| `src/playback.rs` | Live stream registry, per-client listening sessions, started/listened events |
+| `src/integrations.rs` | ListenBrainz and Last.fm submission, retry queue worker, webhook dispatch |
+| `src/outbound.rs` | Outbound HTTP (Tokio socket) and HTTPS (system `curl`) |
+| `src/health.rs` | Read-only library audit |
+| `src/web/integrations.rs` | REST endpoints for streams, health, integrations and API keys |
 | `src/upnp/ssdp.rs` | Multicast SSDP `239.255.255.250:1900` discovery, `M-SEARCH` replies, `ssdp:alive`/`ssdp:byebye` |
 | `src/upnp/xml.rs` | DeviceDescription, ContentDirectory & ConnectionManager SCPDs, SOAP responses, DIDL-Lite 1.0 + DLNA 1.50 XML |
 | `src/upnp/server.rs` | Axum UPnP HTTP server (`/DeviceDescription.xml`, `/scpd/*`, `/control/*`, `/event/*`, `/content/*`, `/aa/*`) |
