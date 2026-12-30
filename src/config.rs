@@ -16,12 +16,17 @@ Composer{_a_to_z_}{_no_track_list_}\r\n\
 Composer\\root\r\n\
 Genre{_no_track_list_}\r\n\
 Genre\\root\r\n\
+Mixes\r\n\
+Mixes\\Track Mix\r\n\
+Mixes\\Album Mix\r\n\
+Mixes\\Decade Mix\r\n\
 Dynamic Browsing\r\n\
 Dynamic Browsing\\Artist{_a_to_z_}\r\n\
 Dynamic Browsing\\Composer{_a_to_z_}\r\n\
 Dynamic Browsing\\Conductor{_a_to_z_}\r\n\
 Dynamic Browsing\\Genre\r\n\
 Dynamic Browsing\\Style\r\n\
+Dynamic Browsing\\Decade\r\n\
 Dynamic Browsing\\Year\r\n\
 Dynamic Browsing\\Rating\r\n\
 Playlists\r\n\
@@ -77,6 +82,8 @@ Additional\\Rating{_no_track_list_}\r\n\
 Additional\\Rating\\root\r\n\
 Additional\\Type{_no_track_list_}\r\n\
 Additional\\Type\\root\r\n\
+Additional\\Decade{_no_track_list_}\r\n\
+Additional\\Decade\\root\r\n\
 Additional\\Year{_no_track_list_}\r\n\
 Additional\\Year\\root\r\n\
 Additional\\Folders & Filename Browsing\r\n\
@@ -97,6 +104,7 @@ pub const BROWSE_OPTIONS: &[&str] = &[
     "Chorus",
     "Period",
     "Style",
+    "Decade",
     "Year",
     "Rating",
     "Compilation",
@@ -132,6 +140,10 @@ pub const BROWSE_OPTIONS: &[&str] = &[
     "Recently Added (90 Days)",
     "Hi-Res Audio",
     "Smart Folders",
+    "Mixes",
+    "Track Mix",
+    "Album Mix",
+    "Decade Mix",
     "Jukebox Track Selection",
     "Jukebox Album Selection",
     "Playlists",

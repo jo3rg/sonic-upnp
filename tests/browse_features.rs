@@ -1,6 +1,6 @@
 use sonic_upnp::browse::{
-    BrowseEntry, ObjectRef, az_bucket_for, browse_object, format_album_title, format_track_title,
-    parse_browse_tree, search_upnp, smart_shuffle_tracks,
+    BrowseEntry, ObjectRef, az_bucket_for, browse_object, build_album_mix_tracks, decade_for_year,
+    format_album_title, format_track_title, parse_browse_tree, search_upnp, smart_shuffle_tracks,
 };
 use sonic_upnp::config::{
     AToZGrouping, AppConfig, DEFAULT_BROWSE_TREE_TEXT, SmartFolderRule, SmartViewMode, StreamMode,
@@ -350,4 +350,197 @@ fn wave1_wiim_features_container_search_smart_shuffle_templates_and_remaps() {
         remap_playlist_entry("/Volumes/Music/Pink Floyd/Time.flac", &remaps),
         "/share/Multimedia/Music/Pink Floyd/Time.flac"
     );
+}
+
+#[test]
+fn mixes_track_album_and_decade_mix_work_end_to_end() {
+    let mut tracks = Vec::new();
+    let mut id = 1u64;
+    // 3 albums across 3 decades with multiple tracks each (added out of track order to test album ordering)
+    let specs = [
+        ("Pink Floyd", "Dark Side of the Moon", "Rock", 1973, 4u32),
+        ("Dire Straits", "Brothers in Arms", "Rock", 1985, 3u32),
+        ("Miles Davis", "Kind of Blue", "Jazz", 1959, 3u32),
+        ("Radiohead", "OK Computer", "Rock", 1997, 3u32),
+        ("Daft Punk", "Random Access Memories", "Electronic", 2013, 3u32),
+    ];
+    for (artist, album, genre, year, n_tracks) in specs {
+        for tr in (1..=n_tracks).rev() {
+            let mut t = sample_track(
+                id,
+                &format!("{album} Track {tr}"),
+                artist,
+                album,
+                genre,
+                year,
+                AudioFormat::Flac,
+                44_100,
+                16,
+                1000 + id as i64,
+                0,
+            );
+            t.track_number = Some(tr);
+            tracks.push(t);
+            id += 1;
+        }
+    }
+    // Add one track without a year to ensure Decade Mix skips it cleanly
+    let mut no_year = sample_track(id, "Undated Jam", "Unknown", "Bootleg", "Rock", 0, AudioFormat::Flac, 44_100, 16, 2000, 0);
+    no_year.year = None;
+    tracks.push(no_year);
+
+    let idx = LibraryIndex::build(tracks, Vec::new(), 1, 1);
+    let counters = LivePlayCounters::new(1);
+    let mut cfg = AppConfig::default();
+    cfg.dynamic_playlist_count = 100;
+    let cp = ControlPointPolicy::default();
+    let tree = parse_browse_tree(DEFAULT_BROWSE_TREE_TEXT);
+
+    // 1. Root contains "Mixes" with Track Mix, Album Mix, Decade Mix
+    let root = browse_object("0", false, 0, 100, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    let mixes_id = root.entries.iter().find_map(|e| match e {
+        BrowseEntry::Container { id, title, .. } if title == "Mixes" => Some(id.clone()),
+        _ => None,
+    }).expect("Root should contain Mixes");
+
+    let mixes = browse_object(&mixes_id, false, 0, 50, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    let mix_titles: Vec<&str> = mixes.entries.iter().filter_map(|e| match e {
+        BrowseEntry::Container { title, .. } => Some(title.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(mix_titles, vec!["Track Mix", "Album Mix", "Decade Mix"]);
+
+    // 2. Track Mix returns all 17 tracks shuffled
+    let track_mix_id = mixes.entries.iter().find_map(|e| match e {
+        BrowseEntry::Container { id, title, .. } if title == "Track Mix" => Some(id.clone()),
+        _ => None,
+    }).unwrap();
+    let track_mix = browse_object(&track_mix_id, false, 0, 100, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    assert_eq!(track_mix.total_matches, 17);
+    assert!(track_mix.entries.iter().all(|e| matches!(e, BrowseEntry::AudioTrack { .. })));
+
+    // 3. Album Mix returns complete albums in disc/track order, never interleaving tracks from different albums
+    let album_mix_id = mixes.entries.iter().find_map(|e| match e {
+        BrowseEntry::Container { id, title, .. } if title == "Album Mix" => Some(id.clone()),
+        _ => None,
+    }).unwrap();
+    let album_mix = browse_object(&album_mix_id, false, 0, 100, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    assert_eq!(album_mix.total_matches, 17);
+    let mut seen_albums: Vec<String> = Vec::new();
+    let mut prev_album = String::new();
+    let mut prev_track_num = 0u32;
+    for entry in &album_mix.entries {
+        let BrowseEntry::AudioTrack { track, .. } = entry else {
+            panic!("Album Mix must return audio tracks");
+        };
+        if track.album != prev_album {
+            assert!(
+                !seen_albums.contains(&track.album),
+                "Album '{}' was split across non-contiguous positions",
+                track.album
+            );
+            seen_albums.push(track.album.clone());
+            prev_album = track.album.clone();
+            prev_track_num = 0;
+        }
+        let tn = track.track_number.unwrap_or(0);
+        assert!(tn >= prev_track_num, "Tracks inside album '{}' out of order", track.album);
+        prev_track_num = tn;
+    }
+
+    // Album Mix respects limit without cutting off a subsequent album mid-way
+    let refs: Vec<&Track> = idx.tracks.iter().collect();
+    let limited = build_album_mix_tracks(refs, &counters, &cfg, 7);
+    assert!(limited.len() <= 7 && !limited.is_empty());
+    // Every album included in `limited` must have all of its tracks present
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for t in &limited {
+        *counts.entry(t.album.clone()).or_default() += 1;
+    }
+    for (alb, got) in counts {
+        let expected = idx.tracks.iter().filter(|t| t.album == alb).count();
+        assert_eq!(got, expected, "Album '{alb}' was truncated in Album Mix");
+    }
+
+    // 4. Decade Mix lists [Random Decade] first, then decades newest-first
+    let decade_mix_id = mixes.entries.iter().find_map(|e| match e {
+        BrowseEntry::Container { id, title, .. } if title == "Decade Mix" => Some(id.clone()),
+        _ => None,
+    }).unwrap();
+    let decade_entries = browse_object(&decade_mix_id, false, 0, 50, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    let d_titles: Vec<&str> = decade_entries.entries.iter().filter_map(|e| match e {
+        BrowseEntry::Container { title, .. } => Some(title.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(d_titles, vec!["[Random Decade]", "2010s", "1990s", "1980s", "1970s", "1950s"]);
+
+    // Opening a specific decade ("1980s") returns only 1980s tracks
+    let eighties_id = decade_entries.entries.iter().find_map(|e| match e {
+        BrowseEntry::Container { id, title, .. } if title == "1980s" => Some(id.clone()),
+        _ => None,
+    }).unwrap();
+    let eighties = browse_object(&eighties_id, false, 0, 50, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    assert_eq!(eighties.total_matches, 3);
+    for e in &eighties.entries {
+        let BrowseEntry::AudioTrack { track, .. } = e else { panic!("expected track") };
+        assert_eq!(track.year.and_then(decade_for_year), Some(1980));
+    }
+
+    // Opening [Random Decade] returns non-empty tracks all from the same decade
+    let rand_decade_id = decade_entries.entries.iter().find_map(|e| match e {
+        BrowseEntry::Container { id, title, .. } if title == "[Random Decade]" => Some(id.clone()),
+        _ => None,
+    }).unwrap();
+    let rand_decade = browse_object(&rand_decade_id, false, 0, 50, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    assert!(!rand_decade.entries.is_empty());
+    let picked_decades: std::collections::HashSet<Option<i32>> = rand_decade.entries.iter().map(|e| match e {
+        BrowseEntry::AudioTrack { track, .. } => track.year.and_then(decade_for_year),
+        _ => None,
+    }).collect();
+    assert_eq!(picked_decades.len(), 1);
+    assert!(!picked_decades.contains(&None));
+
+    // 5. Bare "Mixes" node without children still exposes all three mixes
+    let bare_tree = parse_browse_tree("Mixes\r\n");
+    let bare_mixes_id = ObjectRef::TreeNode {
+        path: vec![0],
+        filters: vec![],
+        az_bucket: None,
+        stream_override: None,
+    }.encode();
+    let bare_mixes = browse_object(&bare_mixes_id, false, 0, 50, "", &bare_tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    let bare_titles: Vec<&str> = bare_mixes.entries.iter().filter_map(|e| match e {
+        BrowseEntry::Container { title, .. } => Some(title.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(bare_titles, vec!["Track Mix", "Album Mix", "Decade Mix"]);
+
+    // 6. Genre -> Rock -> Mixes -> Decade Mix only lists decades that have Rock tracks
+    let genre_id = ObjectRef::TreeNode {
+        path: vec![4], // Genre
+        filters: vec![],
+        az_bucket: None,
+        stream_override: None,
+    }.encode();
+    let genres = browse_object(&genre_id, false, 0, 50, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    let rock_id = genres.entries.iter().find_map(|e| match e {
+        BrowseEntry::Container { id, title, .. } if title == "Rock" => Some(id.clone()),
+        _ => None,
+    }).unwrap();
+    let rock_children = browse_object(&rock_id, false, 0, 50, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    let rock_mixes_id = rock_children.entries.iter().find_map(|e| match e {
+        BrowseEntry::Container { id, title, .. } if title == "Mixes" => Some(id.clone()),
+        _ => None,
+    }).expect("Genre -> Rock -> root should include Mixes");
+    let rock_mixes = browse_object(&rock_mixes_id, false, 0, 50, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    let rock_decade_id = rock_mixes.entries.iter().find_map(|e| match e {
+        BrowseEntry::Container { id, title, .. } if title == "Decade Mix" => Some(id.clone()),
+        _ => None,
+    }).unwrap();
+    let rock_decades = browse_object(&rock_decade_id, false, 0, 50, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    let rd_titles: Vec<&str> = rock_decades.entries.iter().filter_map(|e| match e {
+        BrowseEntry::Container { title, .. } => Some(title.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(rd_titles, vec!["[Random Decade]", "1990s", "1980s", "1970s"]);
 }

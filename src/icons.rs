@@ -49,7 +49,7 @@ pub fn render_category_icon_png(slug: &str) -> Vec<u8> {
         Rgba([30, 64, 175, 255]) // A-Z / 0-9 deep cobalt
     } else if low.contains("radio") || low.contains("tunein") {
         Rgba([14, 116, 144, 255]) // Radio teal
-    } else if low.contains("dynamic") || low.contains("jukebox") || low.contains("shuffle") {
+    } else if low.contains("dynamic") || low.contains("jukebox") || low.contains("shuffle") || low.contains("mix") || low.contains("decade") {
         Rgba([109, 40, 217, 255]) // Smart / dynamic violet
     } else if low.contains("new") || low.contains("recent") || low.contains("top") {
         Rgba([21, 128, 61, 255]) // Discovery green
@@ -126,6 +126,15 @@ fn monograph_for(slug: &str) -> String {
         "frequency" => "HZ".to_string(),
         "channels" => "2C".to_string(),
         "year" => "YR".to_string(),
+        "decade" => "DC".to_string(),
+        "mixes" => "MX".to_string(),
+        "trackmix" => "TM".to_string(),
+        "albummix" => "AM".to_string(),
+        "decademix" => "DM".to_string(),
+        "randomdecade" => "RD".to_string(),
+        s if s.len() == 5 && s.ends_with('s') && s[..4].chars().all(|c| c.is_ascii_digit()) => {
+            format!("{}S", &s[2..4])
+        }
         _ => {
             let up: String = slug
                 .chars()
@@ -197,8 +206,14 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
         'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
         '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
         '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
         '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b10001, 0b01110],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],

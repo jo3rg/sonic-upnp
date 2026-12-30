@@ -113,6 +113,14 @@ pub struct BrowseFilter {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MixKind {
+    Track,
+    Album,
+    DecadeRoot,
+    Decade(Option<i32>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ObjectRef {
     Root,
     TreeNode {
@@ -167,6 +175,11 @@ pub enum ObjectRef {
         subtitle: String,
         url: String,
         mime: String,
+    },
+    Mix {
+        kind: MixKind,
+        filters: Vec<BrowseFilter>,
+        stream_override: Option<String>,
     },
 }
 
@@ -435,6 +448,21 @@ fn build_metadata_entry(
                 .map(|f| f.value.clone())
                 .unwrap_or_else(|| "Items".to_string());
             mk_container(object_id.to_string(), "0".to_string(), title, "object.container.album.musicAlbum", 0, None)
+        }
+        ObjectRef::Mix { kind, .. } => {
+            let (title, class) = match kind {
+                MixKind::Track => ("Track Mix".to_string(), "object.container.playlistContainer"),
+                MixKind::Album => ("Album Mix".to_string(), "object.container.playlistContainer"),
+                MixKind::DecadeRoot => ("Decade Mix".to_string(), "object.container.storageFolder"),
+                MixKind::Decade(Some(d)) => {
+                    (format!("{d}s Mix"), "object.container.playlistContainer")
+                }
+                MixKind::Decade(None) => (
+                    "[Random Decade]".to_string(),
+                    "object.container.playlistContainer",
+                ),
+            };
+            mk_container(object_id.to_string(), "0".to_string(), title, class, 0, None)
         }
         _ => mk_container(object_id.to_string(), "0".to_string(), "Container".to_string(), "object.container", 0, None),
     }
@@ -739,6 +767,44 @@ fn evaluate_children(
         ObjectRef::Radio { kind } => {
             evaluate_radio(parent_id, kind, cfg, radio_browser_cache, tunein_cache)
         }
+        ObjectRef::Mix {
+            kind,
+            filters,
+            stream_override,
+        } => match kind {
+            MixKind::Track => evaluate_smart_tracks(
+                parent_id,
+                "Track Mix",
+                filters,
+                stream_override,
+                index,
+                counters,
+                cfg,
+                cp,
+            ),
+            MixKind::Album => evaluate_album_mix(
+                parent_id,
+                filters,
+                stream_override,
+                index,
+                counters,
+                cfg,
+                cp,
+            ),
+            MixKind::DecadeRoot => {
+                evaluate_decade_mix_root(parent_id, filters, stream_override, index, cfg)
+            }
+            MixKind::Decade(decade) => evaluate_decade_mix_tracks(
+                parent_id,
+                *decade,
+                filters,
+                stream_override,
+                index,
+                counters,
+                cfg,
+                cp,
+            ),
+        },
         ObjectRef::Track { .. } | ObjectRef::VirtualItem { .. } => Vec::new(),
     }
 }
@@ -787,6 +853,83 @@ fn evaluate_tree_node(
                 )
             })
             .collect(),
+
+        "Mixes" => {
+            if !node.children.is_empty() {
+                node.children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let mut cp_path = path.to_vec();
+                        cp_path.push(i);
+                        let class = match c.name.as_str() {
+                            "Track Mix" | "Album Mix" => "object.container.playlistContainer",
+                            _ => "object.container.storageFolder",
+                        };
+                        mk_container(
+                            ObjectRef::TreeNode {
+                                path: cp_path,
+                                filters: filters.to_vec(),
+                                az_bucket: None,
+                                stream_override: ov_opt.clone(),
+                            }
+                            .encode(),
+                            parent_id.to_string(),
+                            c.name.clone(),
+                            class,
+                            c.children.len(),
+                            None,
+                        )
+                    })
+                    .collect()
+            } else {
+                // Fallback when a custom browse tree includes "Mixes" without explicit children.
+                let matching = filter_tracks(index, filters, cfg);
+                let limit = cfg.dynamic_playlist_count.clamp(10, 500);
+                let art = first_art(&matching, cfg);
+                vec![
+                    mk_container(
+                        ObjectRef::Mix {
+                            kind: MixKind::Track,
+                            filters: filters.to_vec(),
+                            stream_override: ov_opt.clone(),
+                        }
+                        .encode(),
+                        parent_id.to_string(),
+                        "Track Mix".to_string(),
+                        "object.container.playlistContainer",
+                        matching.len().min(limit),
+                        art.clone(),
+                    ),
+                    mk_container(
+                        ObjectRef::Mix {
+                            kind: MixKind::Album,
+                            filters: filters.to_vec(),
+                            stream_override: ov_opt.clone(),
+                        }
+                        .encode(),
+                        parent_id.to_string(),
+                        "Album Mix".to_string(),
+                        "object.container.playlistContainer",
+                        matching.len().min(limit),
+                        art.clone(),
+                    ),
+                    mk_container(
+                        ObjectRef::Mix {
+                            kind: MixKind::DecadeRoot,
+                            filters: filters.to_vec(),
+                            stream_override: ov_opt.clone(),
+                        }
+                        .encode(),
+                        parent_id.to_string(),
+                        "Decade Mix".to_string(),
+                        "object.container.storageFolder",
+                        0,
+                        art,
+                    ),
+                ]
+            }
+        }
 
         "Dynamic Browsing" => evaluate_dynamic(
             parent_id,
@@ -944,15 +1087,35 @@ fn evaluate_tree_node(
         ),
 
         "New Tracks" | "Recent Tracks" | "Top Tracks" | "Least Played Tracks"
-        | "Never Played" | "Forgotten Gems" | "Jukebox Track Selection" => evaluate_smart_tracks(
+        | "Never Played" | "Forgotten Gems" | "Jukebox Track Selection" | "Track Mix" => {
+            evaluate_smart_tracks(
+                parent_id,
+                name,
+                filters,
+                &ov_opt,
+                index,
+                counters,
+                cfg,
+                cp,
+            )
+        }
+
+        "Album Mix" => evaluate_album_mix(
             parent_id,
-            name,
             filters,
             &ov_opt,
             index,
             counters,
             cfg,
             cp,
+        ),
+
+        "Decade Mix" => evaluate_decade_mix_root(
+            parent_id,
+            filters,
+            &ov_opt,
+            index,
+            cfg,
         ),
 
         "Smart Folders" => evaluate_smart_folders_root(parent_id, &ov_opt, index, counters, cfg),
@@ -1060,7 +1223,7 @@ fn evaluate_grouped_field(
         })
         .collect();
 
-    if field == "Year" {
+    if matches!(field, "Year" | "Decade") {
         items.sort_by(|a, b| b.0.cmp(&a.0));
     } else {
         items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
@@ -1453,7 +1616,7 @@ fn evaluate_smart_tracks(
             });
             tracks = stale;
         }
-        "Jukebox Track Selection" => {
+        "Jukebox Track Selection" | "Track Mix" => {
             tracks = smart_shuffle_tracks(tracks, counters, cfg, limit);
         }
         _ => {}
@@ -1463,6 +1626,262 @@ fn evaluate_smart_tracks(
     tracks
         .into_iter()
         .take(limit)
+        .map(|t| BrowseEntry::AudioTrack {
+            id: ObjectRef::Track {
+                id: t.id,
+                stream_override: stream_override.clone(),
+            }
+            .encode(),
+            parent_id: parent_id.to_string(),
+            display_title: format_track_title(t, false, cfg, cp),
+            track: t.clone(),
+            stream_override: ov,
+        })
+        .collect()
+}
+
+pub fn decade_for_year(year: i32) -> Option<i32> {
+    if (1000..=2999).contains(&year) {
+        Some((year / 10) * 10)
+    } else {
+        None
+    }
+}
+
+/// Album Mix: randomly selects complete albums (respecting smart-shuffle weights and artist spacing)
+/// and returns their tracks in album order, one full album after another, up to `limit` tracks.
+pub fn build_album_mix_tracks<'a>(
+    tracks: Vec<&'a Track>,
+    counters: &LivePlayCounters,
+    cfg: &AppConfig,
+    limit: usize,
+) -> Vec<&'a Track> {
+    if tracks.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+
+    let mut groups: HashMap<(String, String), Vec<&'a Track>> = HashMap::new();
+    for t in tracks {
+        groups
+            .entry((t.album_artist.clone(), t.album.clone()))
+            .or_default()
+            .push(t);
+    }
+
+    let mut rng = rand::thread_rng();
+    let unplayed_w = cfg.smart_shuffle_unplayed_weight.clamp(1.0, 10.0) as f64;
+    let spacing = cfg.smart_shuffle_artist_spacing.min(20);
+
+    let mut pool: Vec<(Vec<&'a Track>, f64, String)> = groups
+        .into_iter()
+        .map(|((aa, _), mut album_tracks)| {
+            sort_album_tracks(&mut album_tracks);
+            let total_plays: u64 = album_tracks
+                .iter()
+                .map(|t| {
+                    counters
+                        .get(t.id)
+                        .map(|(c, _)| c.max(t.play_count))
+                        .unwrap_or(t.play_count) as u64
+                })
+                .sum();
+            let avg_plays = total_plays as f64 / album_tracks.len().max(1) as f64;
+            let w = if total_plays == 0 {
+                unplayed_w
+            } else {
+                1.0 / (1.0 + avg_plays.ln_1p())
+            };
+            let artist_key = aa.to_ascii_lowercase();
+            (album_tracks, w, artist_key)
+        })
+        .collect();
+
+    pool.shuffle(&mut rng);
+
+    let mut ordered_albums: Vec<Vec<&'a Track>> = Vec::with_capacity(pool.len());
+    if !cfg.smart_shuffle_enabled || pool.len() <= 2 {
+        ordered_albums.extend(pool.into_iter().map(|(tr, _, _)| tr));
+    } else {
+        let mut recent_artists: VecDeque<String> = VecDeque::with_capacity(spacing + 1);
+        while !pool.is_empty() {
+            let mut eligible_sum = 0.0;
+            let mut has_eligible = false;
+            for (_, w, a) in &pool {
+                if spacing == 0 || !recent_artists.iter().any(|r| r == a) {
+                    eligible_sum += *w;
+                    has_eligible = true;
+                }
+            }
+            let pick_idx = if has_eligible && eligible_sum > 0.0 {
+                let mut r = rng.gen_range(0.0..eligible_sum);
+                let mut chosen = 0;
+                for (i, (_, w, a)) in pool.iter().enumerate() {
+                    if spacing == 0 || !recent_artists.iter().any(|ra| ra == a) {
+                        if r <= *w {
+                            chosen = i;
+                            break;
+                        }
+                        r -= *w;
+                        chosen = i;
+                    }
+                }
+                chosen
+            } else {
+                rng.gen_range(0..pool.len())
+            };
+            let (album_tracks, _, artist_key) = pool.swap_remove(pick_idx);
+            ordered_albums.push(album_tracks);
+            if spacing > 0 {
+                recent_artists.push_back(artist_key);
+                if recent_artists.len() > spacing {
+                    recent_artists.pop_front();
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(limit);
+    for album_tracks in ordered_albums {
+        if out.is_empty() {
+            // Always include at least one album, capping only if a single box set exceeds limit.
+            out.extend(album_tracks.into_iter().take(limit));
+            if out.len() >= limit {
+                break;
+            }
+        } else if out.len() + album_tracks.len() <= limit {
+            out.extend(album_tracks);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_album_mix(
+    parent_id: &str,
+    filters: &[BrowseFilter],
+    stream_override: &Option<String>,
+    index: &LibraryIndex,
+    counters: &LivePlayCounters,
+    cfg: &AppConfig,
+    cp: &ControlPointPolicy,
+) -> Vec<BrowseEntry> {
+    let matching = filter_tracks(index, filters, cfg);
+    let limit = cfg.dynamic_playlist_count.clamp(10, 500);
+    let tracks = build_album_mix_tracks(matching, counters, cfg, limit);
+    let ov = EffectiveStream::from_query(stream_override.as_deref());
+    tracks
+        .into_iter()
+        .map(|t| BrowseEntry::AudioTrack {
+            id: ObjectRef::Track {
+                id: t.id,
+                stream_override: stream_override.clone(),
+            }
+            .encode(),
+            parent_id: parent_id.to_string(),
+            display_title: format_track_title(t, false, cfg, cp),
+            track: t.clone(),
+            stream_override: ov,
+        })
+        .collect()
+}
+
+fn evaluate_decade_mix_root(
+    parent_id: &str,
+    filters: &[BrowseFilter],
+    stream_override: &Option<String>,
+    index: &LibraryIndex,
+    cfg: &AppConfig,
+) -> Vec<BrowseEntry> {
+    let matching = filter_tracks(index, filters, cfg);
+    let mut decades: BTreeMap<i32, (usize, Option<String>)> = BTreeMap::new();
+    for t in &matching {
+        if let Some(d) = t.year.and_then(decade_for_year) {
+            let e = decades.entry(d).or_insert((0, None));
+            e.0 += 1;
+            if e.1.is_none() && t.art_hash.is_some() {
+                e.1 = t.art_hash.clone();
+            }
+        }
+    }
+    if decades.is_empty() {
+        return Vec::new();
+    }
+
+    let limit = cfg.dynamic_playlist_count.clamp(10, 500);
+    let mut out = Vec::with_capacity(decades.len() + 1);
+    out.push(mk_container(
+        ObjectRef::Mix {
+            kind: MixKind::Decade(None),
+            filters: filters.to_vec(),
+            stream_override: stream_override.clone(),
+        }
+        .encode(),
+        parent_id.to_string(),
+        "[Random Decade]".to_string(),
+        "object.container.playlistContainer",
+        matching.len().min(limit),
+        first_art(&matching, cfg),
+    ));
+
+    for (d, (cnt, art)) in decades.into_iter().rev() {
+        out.push(mk_container(
+            ObjectRef::Mix {
+                kind: MixKind::Decade(Some(d)),
+                filters: filters.to_vec(),
+                stream_override: stream_override.clone(),
+            }
+            .encode(),
+            parent_id.to_string(),
+            format!("{d}s"),
+            "object.container.playlistContainer",
+            cnt.min(limit),
+            if cfg.upstream_artwork { art } else { None },
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_decade_mix_tracks(
+    parent_id: &str,
+    decade: Option<i32>,
+    filters: &[BrowseFilter],
+    stream_override: &Option<String>,
+    index: &LibraryIndex,
+    counters: &LivePlayCounters,
+    cfg: &AppConfig,
+    cp: &ControlPointPolicy,
+) -> Vec<BrowseEntry> {
+    let matching = filter_tracks(index, filters, cfg);
+    let chosen_decade = match decade {
+        Some(d) => d,
+        None => {
+            let mut available: Vec<i32> = matching
+                .iter()
+                .filter_map(|t| t.year.and_then(decade_for_year))
+                .collect();
+            available.sort_unstable();
+            available.dedup();
+            let mut rng = rand::thread_rng();
+            match available.choose(&mut rng) {
+                Some(&d) => d,
+                None => return Vec::new(),
+            }
+        }
+    };
+
+    let pool: Vec<&Track> = matching
+        .into_iter()
+        .filter(|t| t.year.and_then(decade_for_year) == Some(chosen_decade))
+        .collect();
+    let limit = cfg.dynamic_playlist_count.clamp(10, 500);
+    let tracks = smart_shuffle_tracks(pool, counters, cfg, limit);
+    let ov = EffectiveStream::from_query(stream_override.as_deref());
+    tracks
+        .into_iter()
         .map(|t| BrowseEntry::AudioTrack {
             id: ObjectRef::Track {
                 id: t.id,
@@ -1920,6 +2339,7 @@ fn evaluate_dynamic(
         "Orchestra",
         "Genre",
         "Style",
+        "Decade",
         "Year",
         "Rating",
         "Type",
@@ -2374,6 +2794,14 @@ fn extract_field_values(t: &Track, field: &str, cfg: &AppConfig) -> Vec<(String,
                 single(&t.style)
             }
         }
+        "Decade" => t
+            .year
+            .and_then(decade_for_year)
+            .map(|d| {
+                let s = format!("{d}s");
+                vec![(s.clone(), s)]
+            })
+            .unwrap_or_default(),
         "Year" => t
             .year
             .map(|y| {
@@ -2426,6 +2854,7 @@ fn is_grouping_category(name: &str) -> bool {
             | "Album Artist"
             | "Artist"
             | "Genre"
+            | "Decade"
             | "Year"
             | "Composer"
             | "Conductor"
