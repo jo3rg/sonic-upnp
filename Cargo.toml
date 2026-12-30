@@ -1,6 +1,6 @@
 [package]
 name = "sonic-upnp"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Performance-optimized UPnP/DLNA audio server for QNAP NAS"
 license = "AGPL-3.0-only"

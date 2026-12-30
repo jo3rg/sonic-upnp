@@ -191,7 +191,7 @@ async fn handle_event_sub(
         resp_headers.insert("TIMEOUT", HeaderValue::from_static("Second-1800"));
         resp_headers.insert(
             header::SERVER,
-            HeaderValue::from_static("SonicUPnP/0.4 UPnP/1.0"),
+            HeaderValue::from_static(concat!("SonicUPnP/", env!("CARGO_PKG_VERSION"), " UPnP/1.0")),
         );
     } else if method.as_str().eq_ignore_ascii_case("UNSUBSCRIBE") {
         if let Some(sid) = headers.get("SID").and_then(|v| v.to_str().ok()) {

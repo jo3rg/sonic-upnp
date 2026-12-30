@@ -2,8 +2,11 @@
 
 ## 1. Overview
 
+One process serves three front ends from a single in-memory library:
+
 - **UPnP/DLNA** (`MediaServer:1`): `ContentDirectory` with `Browse` and `Search`, `ConnectionManager`, audio under `/content/*`, album art under `/aa/*`, SSDP discovery and GENA events.
-- **Web UI and REST API** (`/`, `/api/*`) for configuration and status.
+- **OpenSubsonic** (`/rest/*`) for phone and desktop players.
+- **Web UI and REST API** (`/`, `/api/*`) for configuration, status and integrations.
 
 Design choices behind the speed:
 

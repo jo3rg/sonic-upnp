@@ -39,13 +39,13 @@ Both ports can be changed in **Indexing & display**.
 ### Option 1: QNAP App Center (Recommended)
 1. Open **App Center** in QTS / QuTS hero.
 2. Open **Settings** (gear icon) -> **General** -> enable **Allow installation of applications without a valid digital signature**.
-3. Click **Install Manually** (`+` icon), select `dist/SonicUPnP_0.5.0_x86_64.qpkg`, and click **Install**.
+3. Click **Install Manually** (`+` icon), select `dist/SonicUPnP_0.6.0_x86_64.qpkg`, and click **Install**.
 4. Click **Open** on the Sonic UPnP app icon (or browse to `http://<qnap-ip>:45538/`).
 
 ### Option 2: Direct Install via SSH
 ```sh
-ssh admin@<qnap-ip> 'cat > /tmp/SonicUPnP_0.5.0_x86_64.qpkg' < dist/SonicUPnP_0.5.0_x86_64.qpkg
-ssh admin@<qnap-ip> "sh /tmp/SonicUPnP_0.5.0_x86_64.qpkg && rm -f /tmp/SonicUPnP_0.5.0_x86_64.qpkg"
+ssh admin@<qnap-ip> 'cat > /tmp/SonicUPnP_0.6.0_x86_64.qpkg' < dist/SonicUPnP_0.6.0_x86_64.qpkg
+ssh admin@<qnap-ip> "sh /tmp/SonicUPnP_0.6.0_x86_64.qpkg && rm -f /tmp/SonicUPnP_0.6.0_x86_64.qpkg"
 ```
 
 ## Music apps (OpenSubsonic)
@@ -76,7 +76,7 @@ Each selected event is sent as a JSON `POST` and retried once. Events: `playback
 {
   "event": "playback.started",
   "timestamp": "2026-12-30T13:00:00+00:00",
-  "server": { "name": "Sonic UPnP", "version": "0.5.0" },
+  "server": { "name": "Sonic UPnP", "version": "0.6.0" },
   "data": { "client_ip": "192.168.1.50", "user_agent": "…", "started_at": 1798635600, "track": { "title": "…", "artist": "…", "album": "…" } }
 }
 ```

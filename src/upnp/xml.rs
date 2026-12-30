@@ -22,6 +22,7 @@ pub fn xml_escape(input: &str) -> String {
 pub fn device_description_xml(cfg: &AppConfig, base_url: &str) -> String {
     let name = xml_escape(&cfg.friendly_name);
     let udn = xml_escape(&cfg.udn);
+    let version = env!("CARGO_PKG_VERSION");
     let web_url = format!(
         "http://{}:{}",
         base_url
@@ -43,9 +44,9 @@ pub fn device_description_xml(cfg: &AppConfig, base_url: &str) -> String {
     <friendlyName>{name}</friendlyName>
     <manufacturer>Sonic UPnP</manufacturer>
     <manufacturerURL>{web_url}</manufacturerURL>
-    <modelDescription>Sonic UPnP High-Performance UPnP/DLNA Audio Server</modelDescription>
+    <modelDescription>High-performance UPnP/DLNA audio server</modelDescription>
     <modelName>Sonic UPnP</modelName>
-    <modelNumber>0.2.0</modelNumber>
+    <modelNumber>{version}</modelNumber>
     <serialNumber>SONICUPNP-QNAP-001</serialNumber>
     <UDN>{udn}</UDN>
     <dlna:X_DLNADOC xmlns:dlna="urn:schemas-dlna-org:device-1-0">DMS-1.50</dlna:X_DLNADOC>
