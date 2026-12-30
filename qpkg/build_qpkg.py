@@ -180,9 +180,10 @@ def main():
     init_sh = (QPKG_DIR / "SonicUPnP.sh").read_bytes()
     bin_bytes = BINARY.read_bytes()
 
-    icon_64 = make_gif_icon(64, grayscale=False)
-    icon_80 = make_gif_icon(80, grayscale=False)
-    icon_gray = make_gif_icon(64, grayscale=True)
+    qpkg_assets = ROOT / "assets" / "qpkg"
+    icon_64 = (qpkg_assets / "icon-64.gif").read_bytes() if (qpkg_assets / "icon-64.gif").is_file() else make_gif_icon(64, grayscale=False)
+    icon_80 = (qpkg_assets / "icon-80.gif").read_bytes() if (qpkg_assets / "icon-80.gif").is_file() else make_gif_icon(80, grayscale=False)
+    icon_gray = (qpkg_assets / "icon-gray.gif").read_bytes() if (qpkg_assets / "icon-gray.gif").is_file() else make_gif_icon(64, grayscale=True)
 
     control_tgz = build_tar_gz([
         ("qpkg.cfg", qpkg_cfg, 0o644),

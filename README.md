@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon-120.png" alt="Sonic UPnP icon" width="96" height="96" />
+  <img src="assets/brand/sonic-upnp-app-icon.svg" alt="Sonic UPnP logo" width="96" height="96" />
   <h1>Sonic UPnP</h1>
   <p><strong>A fast, self-contained UPnP/DLNA and OpenSubsonic audio server for QNAP NAS, written in Rust.</strong></p>
 

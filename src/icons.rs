@@ -43,48 +43,83 @@ pub fn render_category_icon_png(slug: &str) -> Vec<u8> {
     let size = 120u32;
     let mut img = RgbaImage::new(size, size);
 
-    // Deterministic cohesive palette per category family
+    // Deterministic cohesive palette per category family (aligned with Sonic UPnP obsidian/cobalt identity)
     let low = slug.to_ascii_lowercase();
-    let bg = if low.len() <= 5 && low.chars().all(|c| c.is_ascii_alphanumeric()) {
-        Rgba([30, 64, 175, 255]) // A-Z / 0-9 deep cobalt
+    let (bg, accent) = if low.len() <= 5 && low.chars().all(|c| c.is_ascii_alphanumeric()) {
+        (Rgba([15, 23, 42, 255]), Rgba([56, 189, 248, 255])) // A-Z / 0-9 obsidian + cyan-cobalt
     } else if low.contains("radio") || low.contains("tunein") {
-        Rgba([14, 116, 144, 255]) // Radio teal
+        (Rgba([14, 116, 144, 255]), Rgba([165, 243, 252, 255])) // Radio teal
     } else if low.contains("dynamic") || low.contains("jukebox") || low.contains("shuffle") || low.contains("mix") || low.contains("decade") {
-        Rgba([109, 40, 217, 255]) // Smart / dynamic violet
+        (Rgba([91, 33, 182, 255]), Rgba([196, 181, 253, 255])) // Smart / mixes violet
     } else if low.contains("new") || low.contains("recent") || low.contains("top") {
-        Rgba([21, 128, 61, 255]) // Discovery green
+        (Rgba([21, 128, 61, 255]), Rgba([134, 239, 172, 255])) // Discovery green
     } else if low.contains("folder") || low.contains("playlist") {
-        Rgba([71, 85, 105, 255]) // Slate
+        (Rgba([51, 65, 85, 255]), Rgba([148, 163, 184, 255])) // Slate
     } else if low.contains("stream") || low.contains("bits") || low.contains("freq") || low.contains("type") {
-        Rgba([180, 83, 9, 255]) // Technical amber
+        (Rgba([180, 83, 9, 255]), Rgba([253, 230, 138, 255])) // Technical amber
     } else {
-        Rgba([29, 78, 216, 255]) // Primary Sonic UPnP blue
+        (Rgba([29, 78, 216, 255]), Rgba([147, 197, 253, 255])) // Primary Sonic UPnP cobalt
     };
     let fg = Rgba([248, 250, 252, 255]);
-    let accent = Rgba([191, 219, 254, 255]);
+
+    // Anti-aliased rounded-square tile (pad=4, radius=26) matching the Acoustic Dial app icon
+    let cx = size as f32 / 2.0;
+    let cy = size as f32 / 2.0;
+    let half = (size as f32 / 2.0) - 4.0;
+    let radius = 26.0_f32;
+    let inner_half = half - radius;
+
+    let blend = |dst: Rgba<u8>, src: Rgba<u8>, a: f32| -> Rgba<u8> {
+        let a = a.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        Rgba([
+            (dst[0] as f32 * inv + src[0] as f32 * a).round() as u8,
+            (dst[1] as f32 * inv + src[1] as f32 * a).round() as u8,
+            (dst[2] as f32 * inv + src[2] as f32 * a).round() as u8,
+            255,
+        ])
+    };
+
+    // Acoustic Dial motif: open 60° upper-right aperture (-75°..-15°) with a crisp 45° signal dot
+    let dot_x = cx + 44.0 * (-45.0_f32).to_radians().cos();
+    let dot_y = cy + 44.0 * (-45.0_f32).to_radians().sin();
 
     for y in 0..size {
         for x in 0..size {
-            let in_pad = x >= 6 && x < size - 6 && y >= 6 && y < size - 6;
-            if in_pad {
-                img.put_pixel(x, y, bg);
-            } else {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let qx = (px - cx).abs() - inner_half;
+            let qy = (py - cy).abs() - inner_half;
+            let sdf = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
+            let tile_alpha = (0.5 - sdf).clamp(0.0, 1.0);
+            if tile_alpha <= 0.0 {
                 img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                continue;
             }
-        }
-    }
+            let mut col = bg;
 
-    // Subtle acoustic ring frame
-    let cx = size as f32 / 2.0;
-    let cy = size as f32 / 2.0;
-    for y in 12..(size - 12) {
-        for x in 12..(size - 12) {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let d = (dx * dx + dy * dy).sqrt();
-            if (d - 44.0).abs() < 1.8 {
-                img.put_pixel(x, y, accent);
+            // Open acoustic dial ring (radius 44, thickness 3.2)
+            let dx = px - cx;
+            let dy = py - cy;
+            let d = dx.hypot(dy);
+            let angle = dy.atan2(dx).to_degrees(); // -180..180, -45 is upper-right
+            let in_aperture = (-75.0..=-15.0).contains(&angle);
+            if !in_aperture {
+                let ring_alpha = (1.8 - (d - 44.0).abs()).clamp(0.0, 1.0) * 0.45;
+                if ring_alpha > 0.0 {
+                    col = blend(col, accent, ring_alpha);
+                }
             }
+
+            // 45° signal pulse dot inside the aperture
+            let dd = (px - dot_x).hypot(py - dot_y);
+            let dot_alpha = (4.2 - dd).clamp(0.0, 1.0);
+            if dot_alpha > 0.0 {
+                col = blend(col, accent, dot_alpha);
+            }
+
+            col[3] = (tile_alpha * 255.0).round() as u8;
+            img.put_pixel(x, y, col);
         }
     }
 

@@ -18,12 +18,18 @@ use uuid::Uuid;
 const INDEX_HTML: &str = include_str!("../../web/index.html");
 const APP_CSS: &str = include_str!("../../web/app.css");
 const APP_JS: &str = include_str!("../../web/app.js");
+const FAVICON_SVG: &str = include_str!("../../assets/favicon.svg");
+const FAVICON_ICO: &[u8] = include_bytes!("../../assets/favicon.ico");
+const BRAND_ICON_SVG: &str = include_str!("../../assets/brand/sonic-upnp-app-icon.svg");
 
 pub fn build_web_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/app.css", get(serve_css))
         .route("/app.js", get(serve_js))
+        .route("/favicon.svg", get(serve_favicon_svg))
+        .route("/favicon.ico", get(serve_favicon_ico))
+        .route("/brand-icon.svg", get(serve_brand_icon_svg))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/pin", post(auth_set_pin))
@@ -127,6 +133,42 @@ async fn serve_js() -> Response {
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
         APP_JS,
+    )
+        .into_response()
+}
+
+async fn serve_favicon_svg() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        FAVICON_SVG,
+    )
+        .into_response()
+}
+
+async fn serve_favicon_ico() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/x-icon"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        FAVICON_ICO,
+    )
+        .into_response()
+}
+
+async fn serve_brand_icon_svg() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        BRAND_ICON_SVG,
     )
         .into_response()
 }

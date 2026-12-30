@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Sonic UPnP logo</title>
+  <g id="symbol">
+    <path fill="#0F172A" d="M 232.32 100.05 A 108 108 0 1 1 155.95 23.68 L 149.22 48.79 A 82 82 0 1 0 207.21 106.78 Z"/>
+    <path fill="#0F172A" d="M 191.75 110.92 A 66 66 0 1 1 145.08 64.25 L 138.35 89.36 A 40 40 0 1 0 166.64 117.65 Z"/>
+    <circle cx="128" cy="128" r="22" fill="#0F172A"/>
+    <circle cx="195.18" cy="60.82" r="15" fill="#1D4ED8"/>
+  </g>
+</svg>
