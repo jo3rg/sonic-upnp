@@ -274,11 +274,15 @@ async fn api_save_config(
     if !check_pin(&state, &headers) {
         return unauthorized();
     }
-    let (rescan_needed, old_pin) = {
+    let (rescan_needed, watch_changed, old_pin) = {
         let cur = state.config.read().unwrap();
-        let changed = cur.media_folders != incoming.media_folders
+        let w_changed = cur.media_folders != incoming.media_folders
             || cur.playlist_folders != incoming.playlist_folders
+            || cur.watch_folders != incoming.watch_folders;
+        let changed = w_changed
+            || cur.playlist_path_remaps != incoming.playlist_path_remaps
             || cur.the_handling != incoming.the_handling
+            || cur.sort_ignore_articles != incoming.sort_ignore_articles
             || cur.multi_disc_handling != incoming.multi_disc_handling
             || cur.fill_missing_album_artist != incoming.fill_missing_album_artist
             || cur.fill_missing_artist != incoming.fill_missing_artist
@@ -289,7 +293,7 @@ async fn api_save_config(
             || cur.include_formats != incoming.include_formats
             || cur.exclusions != incoming.exclusions
             || cur.tag_renames != incoming.tag_renames;
-        (changed, cur.pin_hash.clone())
+        (changed, w_changed, cur.pin_hash.clone())
     };
     incoming.pin_hash = old_pin;
     if incoming.udn.trim().is_empty() {
@@ -303,6 +307,11 @@ async fn api_save_config(
             .into_response();
     }
     *state.config.write().unwrap() = incoming;
+
+    if watch_changed {
+        let next = state.watch_reload_tx.borrow().wrapping_add(1);
+        let _ = state.watch_reload_tx.send(next);
+    }
 
     if rescan_needed {
         let st = state.clone();

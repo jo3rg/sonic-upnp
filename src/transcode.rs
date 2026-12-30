@@ -108,10 +108,11 @@ pub fn resolve_stream_mode(
         }
     }
 
-    let configured = cfg
-        .stream_formats
+    let configured = cp
+        .format_overrides
         .get(track.format.ext())
         .copied()
+        .or_else(|| cfg.stream_formats.get(track.format.ext()).copied())
         .unwrap_or(StreamMode::AsIs);
 
     let mode = match configured {
@@ -137,12 +138,17 @@ pub fn resolve_stream_mode(
         }
     };
 
+    // Per-device caps override global caps when set
+    let eff_max_bits = cp.max_bits.unwrap_or(cfg.max_bits);
+    let eff_max_freq = cp.max_frequency.unwrap_or(cfg.max_frequency);
+    let eff_max_ch = cp.max_channels.unwrap_or(cfg.max_channels);
+
     // If ReplayGain or PCM caps force transcoding on PCM formats, upgrade Direct -> WAV
     if mode == EffectiveStream::Direct && !track.format.is_dsd() {
         let needs_rg = cfg.replaygain_mode != ReplayGainMode::Off;
-        let exceeds_bits = cfg.max_bits > 0 && track.bits_per_sample > cfg.max_bits;
-        let exceeds_freq = cfg.max_frequency > 0 && track.sample_rate > cfg.max_frequency;
-        let exceeds_ch = cfg.max_channels > 0 && track.channels > cfg.max_channels;
+        let exceeds_bits = eff_max_bits > 0 && track.bits_per_sample > eff_max_bits;
+        let exceeds_freq = eff_max_freq > 0 && track.sample_rate > eff_max_freq;
+        let exceeds_ch = eff_max_ch > 0 && track.channels > eff_max_ch;
         if needs_rg || exceeds_bits || exceeds_freq || exceeds_ch {
             return EffectiveStream::Wav;
         }
@@ -195,6 +201,7 @@ pub fn spawn_ffmpeg_transcode(
     track: &Track,
     mode: EffectiveStream,
     cfg: &AppConfig,
+    cp: &ControlPointPolicy,
 ) -> Result<tokio::process::Child> {
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.arg("-hide_banner")
@@ -223,25 +230,30 @@ pub fn spawn_ffmpeg_transcode(
         cmd.arg("-af").arg(filters.join(","));
     }
 
-    let configured_single = cfg
-        .stream_formats
+    let configured_single = cp
+        .format_overrides
         .get(track.format.ext())
         .copied()
+        .or_else(|| cfg.stream_formats.get(track.format.ext()).copied())
         .map(|m| m == StreamMode::AsIsSingle)
         .unwrap_or(false);
 
-    if (cfg.max_channels > 0 && track.channels > cfg.max_channels)
+    let eff_max_ch = cp.max_channels.unwrap_or(cfg.max_channels);
+    let eff_max_freq = cp.max_frequency.unwrap_or(cfg.max_frequency);
+    let eff_max_bits = cp.max_bits.unwrap_or(cfg.max_bits);
+
+    if (eff_max_ch > 0 && track.channels > eff_max_ch)
         || (configured_single && track.channels > 2)
     {
-        let ch = if cfg.max_channels > 0 { cfg.max_channels } else { 2 };
+        let ch = if eff_max_ch > 0 { eff_max_ch } else { 2 };
         cmd.arg("-ac").arg(ch.to_string());
     }
-    if cfg.max_frequency > 0 && track.sample_rate > cfg.max_frequency {
-        cmd.arg("-ar").arg(cfg.max_frequency.to_string());
+    if eff_max_freq > 0 && track.sample_rate > eff_max_freq {
+        cmd.arg("-ar").arg(eff_max_freq.to_string());
     }
 
-    let target_bits = if cfg.max_bits > 0 && track.bits_per_sample > cfg.max_bits {
-        cfg.max_bits
+    let target_bits = if eff_max_bits > 0 && track.bits_per_sample > eff_max_bits {
+        eff_max_bits
     } else if cfg.replaygain_mode != ReplayGainMode::Off && cfg.replaygain_24bit {
         24
     } else if track.bits_per_sample >= 24 {

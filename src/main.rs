@@ -227,56 +227,82 @@ fn spawn_periodic_rescan(state: Arc<AppState>, mut shutdown: watch::Receiver<boo
 
 fn spawn_folder_watcher(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
     tokio::spawn(async move {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(16);
-        let folders = {
-            let cfg = state.config.read().unwrap();
-            if !cfg.watch_folders {
-                return;
-            }
-            cfg.media_folders.clone()
-        };
-        if folders.is_empty() {
-            return;
-        }
-
-        let tx_cb = tx.clone();
-        let watcher_res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(ev) = res {
-                if matches!(
-                    ev.kind,
-                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                ) {
-                    let _ = tx_cb.try_send(());
-                }
-            }
-        });
-
-        let mut watcher: RecommendedWatcher = match watcher_res {
-            Ok(w) => w,
-            Err(e) => {
-                warn!("Folder watcher unavailable: {e}");
-                return;
-            }
-        };
-
-        for dir in &folders {
-            let p = PathBuf::from(dir);
-            if p.is_dir() {
-                if let Err(e) = watcher.watch(&p, RecursiveMode::Recursive) {
-                    warn!("Could not watch {dir}: {e}");
-                }
-            }
-        }
+        let mut reload_rx = state.watch_reload_tx.subscribe();
 
         loop {
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                Some(()) = rx.recv() => {
-                    // Debounce burst file copies (e.g. ripping an album to NAS)
-                    sleep(Duration::from_secs(4)).await;
-                    while rx.try_recv().is_ok() {}
-                    let _ = state.trigger_scan(false).await;
+            let (enabled, folders) = {
+                let cfg = state.config.read().unwrap();
+                let mut all = cfg.media_folders.clone();
+                for pf in &cfg.playlist_folders {
+                    if !all.iter().any(|m| m == pf) {
+                        all.push(pf.clone());
+                    }
                 }
+                (cfg.watch_folders, all)
+            };
+
+            if !enabled || folders.is_empty() {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = reload_rx.changed() => continue,
+                }
+            }
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(16);
+            let tx_cb = tx.clone();
+            let watcher_res =
+                notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    if let Ok(ev) = res {
+                        if matches!(
+                            ev.kind,
+                            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                        ) {
+                            let _ = tx_cb.try_send(());
+                        }
+                    }
+                });
+
+            let mut watcher: RecommendedWatcher = match watcher_res {
+                Ok(w) => w,
+                Err(e) => {
+                    warn!("Folder watcher unavailable: {e}");
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = reload_rx.changed() => continue,
+                    }
+                }
+            };
+
+            for dir in &folders {
+                let p = PathBuf::from(dir);
+                if p.is_dir() {
+                    if let Err(e) = watcher.watch(&p, RecursiveMode::Recursive) {
+                        warn!("Could not watch {dir}: {e}");
+                    }
+                }
+            }
+
+            let mut should_exit = false;
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        should_exit = true;
+                        break;
+                    }
+                    _ = reload_rx.changed() => {
+                        info!("Folder watcher reloading watches after config update");
+                        break;
+                    }
+                    Some(()) = rx.recv() => {
+                        // Debounce burst file copies (e.g. ripping an album or saving a playlist)
+                        sleep(Duration::from_secs(4)).await;
+                        while rx.try_recv().is_ok() {}
+                        let _ = state.trigger_scan(false).await;
+                    }
+                }
+            }
+            if should_exit {
+                break;
             }
         }
     });

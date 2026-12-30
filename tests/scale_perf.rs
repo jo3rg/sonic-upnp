@@ -51,6 +51,8 @@ fn benchmark_50k_tracks_browse_and_search_latency() {
             conductors: vec![format!("Conductor {}", i % 40)],
             genres: vec![genre],
             styles: vec!["Hi-Res".to_string()],
+            disc_subtitle: String::new(),
+            movement: String::new(),
             orchestra: String::new(),
             soloists: String::new(),
             chorus: String::new(),

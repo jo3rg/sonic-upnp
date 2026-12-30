@@ -221,6 +221,10 @@ pub struct Track {
 
     // Extended classical & technical metadata fields
     #[serde(default)]
+    pub disc_subtitle: String,
+    #[serde(default)]
+    pub movement: String,
+    #[serde(default)]
     pub orchestra: String,
     #[serde(default)]
     pub soloists: String,

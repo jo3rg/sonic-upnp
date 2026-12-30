@@ -1,18 +1,23 @@
-use crate::config::{AToZGrouping, AppConfig, SortTagHandling};
+use crate::config::{AToZGrouping, AppConfig, SmartViewMode, SortTagHandling};
 use crate::icons::{category_slug, find_user_image};
-use crate::index::{LibraryIndex, LivePlayCounters};
+use crate::index::{
+    LibraryIndex, LivePlayCounters, SearchClass, SearchClause, eval_text_match,
+    matches_track_clauses, parse_search_query,
+};
 use crate::model::{BrowseTreeNode, Track};
 use crate::radio::{RadioStation, parse_user_radio_stations};
-use crate::rules::ControlPointPolicy;
+use crate::rules::{ControlPointPolicy, matches_smart_query};
 use crate::transcode::EffectiveStream;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 const USER_IMAGE_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_');
+use rand::Rng;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 
 const STR_A_TO_Z: &str = "{_a_to_z_}";
@@ -132,6 +137,14 @@ pub enum ObjectRef {
         title: String,
         filters: Vec<BrowseFilter>,
         shuffle: bool,
+        stream_override: Option<String>,
+    },
+    DynamicJukeboxAlbums {
+        filters: Vec<BrowseFilter>,
+        stream_override: Option<String>,
+    },
+    SmartFolder {
+        index: usize,
         stream_override: Option<String>,
     },
     Playlist {
@@ -649,9 +662,8 @@ fn evaluate_children(
         } => {
             let mut tracks = filter_tracks(index, filters, cfg);
             if *shuffle {
-                let mut rng = rand::thread_rng();
-                tracks.shuffle(&mut rng);
-                tracks.truncate(cfg.dynamic_playlist_count.max(50));
+                let limit = cfg.dynamic_playlist_count.clamp(10, 500);
+                tracks = smart_shuffle_tracks(tracks, counters, cfg, limit);
             } else {
                 sort_album_tracks(&mut tracks);
             }
@@ -671,6 +683,31 @@ fn evaluate_children(
                 })
                 .collect()
         }
+        ObjectRef::DynamicJukeboxAlbums {
+            filters,
+            stream_override,
+        } => evaluate_smart_albums(
+            parent_id,
+            "Jukebox Album Selection",
+            &[],
+            filters,
+            stream_override,
+            index,
+            counters,
+            cfg,
+        ),
+        ObjectRef::SmartFolder {
+            index: sf_idx,
+            stream_override,
+        } => evaluate_custom_smart_folder(
+            parent_id,
+            *sf_idx,
+            stream_override,
+            index,
+            counters,
+            cfg,
+            cp,
+        ),
         ObjectRef::Playlist {
             index: pl_idx,
             stream_override,
@@ -857,7 +894,8 @@ fn evaluate_tree_node(
         "Title" => {
             let mut matching = filter_tracks(index, filters, cfg);
             matching.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-            if node.a_to_z && az_bucket.is_none() && matching.len() > 25 {
+            let auto_az = cfg.auto_az_threshold > 0 && matching.len() > cfg.auto_az_threshold;
+            if ((node.a_to_z && matching.len() > 25) || auto_az) && az_bucket.is_none() {
                 return build_az_buckets(
                     parent_id,
                     path,
@@ -879,7 +917,9 @@ fn evaluate_tree_node(
                     }
                     .encode(),
                     parent_id: parent_id.to_string(),
-                    display_title: if cfg.title_with_artist && !cp.no_end_artist {
+                    display_title: if !cfg.track_title_template.trim().is_empty() {
+                        format_track_title(t, false, cfg, cp)
+                    } else if cfg.title_with_artist && !cp.no_end_artist {
                         format!("{} - {}", t.title, t.artist)
                     } else {
                         t.title.clone()
@@ -891,7 +931,8 @@ fn evaluate_tree_node(
         }
 
         "New Albums" | "Recent Albums" | "Top Albums" | "Least Played Albums"
-        | "Jukebox Album Selection" => evaluate_smart_albums(
+        | "Jukebox Album Selection" | "Recently Added (30 Days)"
+        | "Recently Added (90 Days)" | "Hi-Res Audio" => evaluate_smart_albums(
             parent_id,
             name,
             path,
@@ -903,7 +944,7 @@ fn evaluate_tree_node(
         ),
 
         "New Tracks" | "Recent Tracks" | "Top Tracks" | "Least Played Tracks"
-        | "Jukebox Track Selection" => evaluate_smart_tracks(
+        | "Never Played" | "Forgotten Gems" | "Jukebox Track Selection" => evaluate_smart_tracks(
             parent_id,
             name,
             filters,
@@ -913,6 +954,8 @@ fn evaluate_tree_node(
             cfg,
             cp,
         ),
+
+        "Smart Folders" => evaluate_smart_folders_root(parent_id, &ov_opt, index, counters, cfg),
 
         "Top Artists" => evaluate_top_artists(
             parent_id,
@@ -964,8 +1007,10 @@ fn evaluate_grouped_field(
     cfg: &AppConfig,
 ) -> Vec<BrowseEntry> {
     let matching = filter_tracks(index, filters, cfg);
-    let mut groups: HashMap<String, (String, usize, Option<String>, Option<String>, Option<i32>)> =
-        HashMap::new();
+    let mut groups: HashMap<
+        String,
+        (String, usize, Option<String>, Option<String>, Option<i32>, u16, u32, &'static str),
+    > = HashMap::new();
 
     for t in &matching {
         for (display_val, sort_val) in extract_field_values(t, field, cfg) {
@@ -976,11 +1021,20 @@ fn evaluate_grouped_field(
                     t.art_hash.clone(),
                     Some(t.album_artist.clone()),
                     t.year,
+                    t.bits_per_sample,
+                    t.sample_rate,
+                    t.format.display_type(),
                 )
             });
             entry.1 += 1;
             if entry.2.is_none() && t.art_hash.is_some() {
                 entry.2 = t.art_hash.clone();
+            }
+            if t.bits_per_sample > entry.5 {
+                entry.5 = t.bits_per_sample;
+            }
+            if t.sample_rate > entry.6 {
+                entry.6 = t.sample_rate;
             }
         }
     }
@@ -989,11 +1043,22 @@ fn evaluate_grouped_field(
         groups.retain(|_, v| v.1 > cfg.hide_albums_max_tracks);
     }
 
-    let mut items: Vec<(String, String, usize, Option<String>, Option<String>, Option<i32>)> =
-        groups
-            .into_iter()
-            .map(|(k, (sk, cnt, art, artist, year))| (k, sk, cnt, art, artist, year))
-            .collect();
+    let mut items: Vec<(
+        String,
+        String,
+        usize,
+        Option<String>,
+        Option<String>,
+        Option<i32>,
+        u16,
+        u32,
+        &'static str,
+    )> = groups
+        .into_iter()
+        .map(|(k, (sk, cnt, art, artist, year, bits, sr, fmt))| {
+            (k, sk, cnt, art, artist, year, bits, sr, fmt)
+        })
+        .collect();
 
     if field == "Year" {
         items.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1001,13 +1066,14 @@ fn evaluate_grouped_field(
         items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     }
 
-    if node.a_to_z && az_bucket.is_none() && items.len() > 20 {
+    let auto_az = cfg.auto_az_threshold > 0 && items.len() > cfg.auto_az_threshold;
+    if ((node.a_to_z && items.len() > 20) || auto_az) && az_bucket.is_none() {
         return build_az_buckets(
             parent_id,
             path,
             filters,
             stream_override,
-            items.iter().map(|(name, sort_k, _, art, _, _)| {
+            items.iter().map(|(name, sort_k, _, art, _, _, _, _, _)| {
                 let key = if cfg.sort_tag_handling == SortTagHandling::IgnoreSort {
                     name.as_str()
                 } else {
@@ -1020,7 +1086,7 @@ fn evaluate_grouped_field(
     }
 
     if let Some(bucket) = az_bucket {
-        items.retain(|(name, sort_k, _, _, _, _)| {
+        items.retain(|(name, sort_k, _, _, _, _, _, _, _)| {
             let key = if cfg.sort_tag_handling == SortTagHandling::IgnoreSort {
                 name.as_str()
             } else {
@@ -1040,19 +1106,23 @@ fn evaluate_grouped_field(
 
     items
         .into_iter()
-        .map(|(val, _, cnt, art, artist, year)| {
+        .map(|(val, _, cnt, art, artist, year, bits, sr, fmt)| {
             let mut next_filters = filters.to_vec();
             next_filters.push(BrowseFilter {
                 field: field.to_string(),
                 value: val.clone(),
                 exclude: false,
             });
-            let display_title = if field == "Album" && cfg.album_with_artist {
-                if let Some(ref a) = artist {
-                    format!("{val} - {a}")
-                } else {
-                    val.clone()
-                }
+            let display_title = if field == "Album" {
+                format_album_title(
+                    &val,
+                    artist.as_deref().unwrap_or(""),
+                    year,
+                    bits,
+                    sr,
+                    fmt,
+                    cfg,
+                )
             } else {
                 val.clone()
             };
@@ -1132,7 +1202,8 @@ fn evaluate_special_albums(
         }),
     }
 
-    if node.a_to_z && az_bucket.is_none() && list.len() > 20 {
+    let auto_az = cfg.auto_az_threshold > 0 && list.len() > cfg.auto_az_threshold;
+    if ((node.a_to_z && list.len() > 20) || auto_az) && az_bucket.is_none() {
         return build_az_buckets(
             parent_id,
             path,
@@ -1200,16 +1271,31 @@ fn evaluate_smart_albums(
     cfg: &AppConfig,
 ) -> Vec<BrowseEntry> {
     let matching = filter_tracks(index, filters, cfg);
-    let mut map: HashMap<(String, String), (usize, i64, i64, u64, Option<String>, Option<i32>)> =
-        HashMap::new();
+    let now_ts = Utc::now().timestamp();
+    let mut map: HashMap<
+        (String, String),
+        (usize, i64, i64, u64, Option<String>, Option<i32>, bool, u16, u32, &'static str),
+    > = HashMap::new();
     for t in &matching {
         let (pc, lp) = counters
             .get(t.id)
             .map(|(c, ts)| (c.max(t.play_count), ts.max(t.last_played.unwrap_or(0))))
             .unwrap_or((t.play_count, t.last_played.unwrap_or(0)));
+        let is_hires = t.bits_per_sample >= 24 || t.sample_rate > 48_000 || t.format.is_dsd();
         let e = map
             .entry((t.album_artist.clone(), t.album.clone()))
-            .or_insert((0, 0, 0, 0, t.art_hash.clone(), t.year));
+            .or_insert((
+                0,
+                0,
+                0,
+                0,
+                t.art_hash.clone(),
+                t.year,
+                is_hires,
+                t.bits_per_sample,
+                t.sample_rate,
+                t.format.display_type(),
+            ));
         e.0 += 1;
         e.1 = e.1.max(t.added_at);
         e.2 = e.2.max(lp);
@@ -1217,11 +1303,32 @@ fn evaluate_smart_albums(
         if e.4.is_none() && t.art_hash.is_some() {
             e.4 = t.art_hash.clone();
         }
+        e.6 = e.6 || is_hires;
+        if t.bits_per_sample > e.7 {
+            e.7 = t.bits_per_sample;
+        }
+        if t.sample_rate > e.8 {
+            e.8 = t.sample_rate;
+        }
     }
 
     let mut list: Vec<_> = map.into_iter().collect();
     match mode {
         "New Albums" => list.sort_by(|a, b| b.1.1.cmp(&a.1.1)),
+        "Recently Added (30 Days)" => {
+            let cutoff = now_ts - 30 * 86_400;
+            list.retain(|a| a.1.1 >= cutoff);
+            list.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+        }
+        "Recently Added (90 Days)" => {
+            let cutoff = now_ts - 90 * 86_400;
+            list.retain(|a| a.1.1 >= cutoff);
+            list.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+        }
+        "Hi-Res Audio" => {
+            list.retain(|a| a.1.6);
+            list.sort_by(|a, b| a.0.1.to_lowercase().cmp(&b.0.1.to_lowercase()));
+        }
         "Recent Albums" => {
             list.retain(|a| a.1.2 > 0);
             list.sort_by(|a, b| b.1.2.cmp(&a.1.2));
@@ -1242,7 +1349,7 @@ fn evaluate_smart_albums(
     let limit = cfg.dynamic_playlist_count.clamp(10, 500);
     list.into_iter()
         .take(limit)
-        .map(|((aa, alb), (cnt, _, _, _, art, yr))| {
+        .map(|((aa, alb), (cnt, _, _, _, art, yr, _, bits, sr, fmt))| {
             let mut next_filters = filters.to_vec();
             next_filters.push(BrowseFilter {
                 field: "Album Artist".to_string(),
@@ -1254,6 +1361,18 @@ fn evaluate_smart_albums(
                 value: alb.clone(),
                 exclude: false,
             });
+            let title = if !cfg.album_title_template.trim().is_empty() {
+                format_album_title(&alb, &aa, yr, bits, sr, fmt, cfg)
+            } else if mode == "Hi-Res Audio" {
+                let khz = if sr % 1000 == 0 {
+                    format!("{}", sr / 1000)
+                } else {
+                    format!("{:.1}", sr as f64 / 1000.0)
+                };
+                format!("{alb} - {aa} [{bits}/{khz}]")
+            } else {
+                format!("{alb} - {aa}")
+            };
             BrowseEntry::Container {
                 id: ObjectRef::TreeValue {
                     path: Vec::new(),
@@ -1262,7 +1381,7 @@ fn evaluate_smart_albums(
                 }
                 .encode(),
                 parent_id: parent_id.to_string(),
-                title: format!("{alb} - {aa}"),
+                title,
                 upnp_class: "object.container.album.musicAlbum",
                 child_count: cnt,
                 art_hash: art,
@@ -1288,6 +1407,7 @@ fn evaluate_smart_tracks(
     cp: &ControlPointPolicy,
 ) -> Vec<BrowseEntry> {
     let mut tracks = filter_tracks(index, filters, cfg);
+    let now_ts = Utc::now().timestamp();
     let score = |t: &Track| -> (u32, i64) {
         counters
             .get(t.id)
@@ -1295,6 +1415,7 @@ fn evaluate_smart_tracks(
             .unwrap_or((t.play_count, t.last_played.unwrap_or(0)))
     };
 
+    let limit = cfg.dynamic_playlist_count.clamp(10, 500);
     match mode {
         "New Tracks" => tracks.sort_by(|a, b| b.added_at.cmp(&a.added_at)),
         "Recent Tracks" => {
@@ -1303,14 +1424,41 @@ fn evaluate_smart_tracks(
         }
         "Top Tracks" => tracks.sort_by(|a, b| score(b).0.cmp(&score(a).0)),
         "Least Played Tracks" => tracks.sort_by(|a, b| score(a).0.cmp(&score(b).0)),
+        "Never Played" => {
+            tracks.retain(|t| score(t).0 == 0);
+            tracks.sort_by(|a, b| b.added_at.cmp(&a.added_at));
+        }
+        "Forgotten Gems" => {
+            let stale_cutoff = now_ts - 90 * 86_400;
+            let mut stale: Vec<&Track> = tracks
+                .iter()
+                .copied()
+                .filter(|t| {
+                    let (pc, lp) = score(t);
+                    pc > 0 && lp > 0 && lp <= stale_cutoff
+                })
+                .collect();
+            if stale.is_empty() {
+                stale = tracks
+                    .into_iter()
+                    .filter(|t| score(t).0 > 0)
+                    .collect();
+            }
+            stale.sort_by(|a, b| {
+                let (pa, la) = score(a);
+                let (pb, lb) = score(b);
+                la.cmp(&lb)
+                    .then_with(|| b.rating.unwrap_or(0).cmp(&a.rating.unwrap_or(0)))
+                    .then_with(|| pb.cmp(&pa))
+            });
+            tracks = stale;
+        }
         "Jukebox Track Selection" => {
-            let mut rng = rand::thread_rng();
-            tracks.shuffle(&mut rng);
+            tracks = smart_shuffle_tracks(tracks, counters, cfg, limit);
         }
         _ => {}
     }
 
-    let limit = cfg.dynamic_playlist_count.clamp(10, 500);
     let ov = EffectiveStream::from_query(stream_override.as_deref());
     tracks
         .into_iter()
@@ -1327,6 +1475,251 @@ fn evaluate_smart_tracks(
             stream_override: ov,
         })
         .collect()
+}
+
+fn evaluate_smart_folders_root(
+    parent_id: &str,
+    stream_override: &Option<String>,
+    index: &LibraryIndex,
+    counters: &LivePlayCounters,
+    cfg: &AppConfig,
+) -> Vec<BrowseEntry> {
+    let now_ts = Utc::now().timestamp();
+    cfg.smart_folders
+        .iter()
+        .enumerate()
+        .map(|(i, rule)| {
+            let mut art = None;
+            let mut cnt = 0usize;
+            for t in &index.tracks {
+                let (pc, lp) = counters
+                    .get(t.id)
+                    .map(|(c, ts)| (c.max(t.play_count), Some(ts.max(t.last_played.unwrap_or(0)))))
+                    .unwrap_or((t.play_count, t.last_played));
+                if matches_smart_query(t, &rule.query, now_ts, pc, lp) {
+                    cnt += 1;
+                    if art.is_none() && cfg.upstream_artwork {
+                        art = t.art_hash.clone();
+                    }
+                }
+            }
+            mk_container(
+                ObjectRef::SmartFolder {
+                    index: i,
+                    stream_override: stream_override.clone(),
+                }
+                .encode(),
+                parent_id.to_string(),
+                rule.name.clone(),
+                "object.container",
+                cnt.min(rule.limit.max(10)),
+                art,
+            )
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_custom_smart_folder(
+    parent_id: &str,
+    sf_idx: usize,
+    stream_override: &Option<String>,
+    index: &LibraryIndex,
+    counters: &LivePlayCounters,
+    cfg: &AppConfig,
+    cp: &ControlPointPolicy,
+) -> Vec<BrowseEntry> {
+    let Some(rule) = cfg.smart_folders.get(sf_idx) else {
+        return Vec::new();
+    };
+    let now_ts = Utc::now().timestamp();
+    let mut matching: Vec<&Track> = index
+        .tracks
+        .iter()
+        .filter(|t| {
+            let (pc, lp) = counters
+                .get(t.id)
+                .map(|(c, ts)| (c.max(t.play_count), Some(ts.max(t.last_played.unwrap_or(0)))))
+                .unwrap_or((t.play_count, t.last_played));
+            matches_smart_query(t, &rule.query, now_ts, pc, lp)
+        })
+        .collect();
+
+    let limit = rule.limit.clamp(10, 500);
+    match rule.view_mode {
+        SmartViewMode::Albums => {
+            let mut albums: HashMap<
+                (String, String),
+                (usize, Option<i32>, Option<String>, u16, u32, &'static str),
+            > = HashMap::new();
+            for t in &matching {
+                let e = albums.entry((t.album_artist.clone(), t.album.clone())).or_insert((
+                    0,
+                    t.year,
+                    t.art_hash.clone(),
+                    t.bits_per_sample,
+                    t.sample_rate,
+                    t.format.display_type(),
+                ));
+                e.0 += 1;
+                if e.2.is_none() && t.art_hash.is_some() {
+                    e.2 = t.art_hash.clone();
+                }
+            }
+            let mut list: Vec<_> = albums.into_iter().collect();
+            list.sort_by(|a, b| a.0.1.to_lowercase().cmp(&b.0.1.to_lowercase()));
+            list.into_iter()
+                .take(limit)
+                .map(|((aa, alb), (cnt, yr, art, bits, sr, fmt))| {
+                    let filters = vec![
+                        BrowseFilter {
+                            field: "Album Artist".to_string(),
+                            value: aa.clone(),
+                            exclude: false,
+                        },
+                        BrowseFilter {
+                            field: "Album".to_string(),
+                            value: alb.clone(),
+                            exclude: false,
+                        },
+                    ];
+                    let title = if !cfg.album_title_template.trim().is_empty() {
+                        format_album_title(&alb, &aa, yr, bits, sr, fmt, cfg)
+                    } else {
+                        format!("{alb} - {aa}")
+                    };
+                    BrowseEntry::Container {
+                        id: ObjectRef::TreeValue {
+                            path: Vec::new(),
+                            filters,
+                            stream_override: stream_override.clone(),
+                        }
+                        .encode(),
+                        parent_id: parent_id.to_string(),
+                        title,
+                        upnp_class: "object.container.album.musicAlbum",
+                        child_count: cnt,
+                        art_hash: art,
+                        icon_path: None,
+                        artist: Some(aa),
+                        album: Some(alb),
+                        genre: None,
+                        year: yr,
+                    }
+                })
+                .collect()
+        }
+        SmartViewMode::Shuffle | SmartViewMode::Tracks => {
+            if rule.view_mode == SmartViewMode::Shuffle {
+                matching = smart_shuffle_tracks(matching, counters, cfg, limit);
+            } else {
+                sort_album_tracks(&mut matching);
+                matching.truncate(limit);
+            }
+            let ov = EffectiveStream::from_query(stream_override.as_deref());
+            matching
+                .into_iter()
+                .map(|t| BrowseEntry::AudioTrack {
+                    id: ObjectRef::Track {
+                        id: t.id,
+                        stream_override: stream_override.clone(),
+                    }
+                    .encode(),
+                    parent_id: parent_id.to_string(),
+                    display_title: format_track_title(t, false, cfg, cp),
+                    track: t.clone(),
+                    stream_override: ov,
+                })
+                .collect()
+        }
+    }
+}
+
+/// Smart Shuffle: weights unplayed & rarely played tracks higher while spacing out repeated artists.
+pub fn smart_shuffle_tracks<'a>(
+    mut tracks: Vec<&'a Track>,
+    counters: &LivePlayCounters,
+    cfg: &AppConfig,
+    limit: usize,
+) -> Vec<&'a Track> {
+    let mut rng = rand::thread_rng();
+    if !cfg.smart_shuffle_enabled || tracks.len() <= 2 {
+        tracks.shuffle(&mut rng);
+        tracks.truncate(limit);
+        return tracks;
+    }
+
+    let unplayed_w = cfg.smart_shuffle_unplayed_weight.clamp(1.0, 10.0) as f64;
+    let spacing = cfg.smart_shuffle_artist_spacing.min(20);
+    let target = limit.min(tracks.len());
+
+    tracks.shuffle(&mut rng);
+    let mut pool: Vec<(&'a Track, f64, String)> = tracks
+        .into_iter()
+        .take((target * 6).max(600))
+        .map(|t| {
+            let pc = counters
+                .get(t.id)
+                .map(|(c, _)| c.max(t.play_count))
+                .unwrap_or(t.play_count);
+            let w = if pc == 0 {
+                unplayed_w
+            } else {
+                1.0 / (1.0 + (pc as f64).ln_1p())
+            };
+            let artist_key = if !t.album_artist.is_empty() {
+                t.album_artist.to_ascii_lowercase()
+            } else {
+                t.artist.to_ascii_lowercase()
+            };
+            (t, w, artist_key)
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(target);
+    let mut recent_artists: VecDeque<String> = VecDeque::with_capacity(spacing + 1);
+
+    for _ in 0..target {
+        if pool.is_empty() {
+            break;
+        }
+        let mut eligible_sum = 0.0;
+        let mut has_eligible = false;
+        for (_, w, a) in &pool {
+            if spacing == 0 || !recent_artists.iter().any(|r| r == a) {
+                eligible_sum += *w;
+                has_eligible = true;
+            }
+        }
+
+        let pick_idx = if has_eligible && eligible_sum > 0.0 {
+            let mut r = rng.gen_range(0.0..eligible_sum);
+            let mut chosen = 0;
+            for (i, (_, w, a)) in pool.iter().enumerate() {
+                if spacing == 0 || !recent_artists.iter().any(|ra| ra == a) {
+                    if r <= *w {
+                        chosen = i;
+                        break;
+                    }
+                    r -= *w;
+                    chosen = i;
+                }
+            }
+            chosen
+        } else {
+            rng.gen_range(0..pool.len())
+        };
+
+        let (track, _, artist_key) = pool.swap_remove(pick_idx);
+        out.push(track);
+        if spacing > 0 {
+            recent_artists.push_back(artist_key);
+            if recent_artists.len() > spacing {
+                recent_artists.pop_front();
+            }
+        }
+    }
+    out
 }
 
 fn evaluate_top_artists(
@@ -1484,6 +1877,18 @@ fn evaluate_dynamic(
             format!("[Albums] ({} tracks)", matching.len()),
             "object.container",
             matching.len(),
+            first_art(&matching, cfg),
+        ));
+        out.push(mk_container(
+            ObjectRef::DynamicJukeboxAlbums {
+                filters: filters.to_vec(),
+                stream_override: ov_opt.clone(),
+            }
+            .encode(),
+            parent_id.to_string(),
+            "[Jukebox Albums]".to_string(),
+            "object.container",
+            matching.len().min(cfg.dynamic_playlist_count.clamp(10, 500)),
             first_art(&matching, cfg),
         ));
     }
@@ -1946,6 +2351,8 @@ fn extract_field_values(t: &Track, field: &str, cfg: &AppConfig) -> Vec<(String,
             }
         }
         "Work" => single(&t.work),
+        "Movement" => single(&t.movement),
+        "Disc Subtitle" => single(&t.disc_subtitle),
         "Orchestra" => single(&t.orchestra),
         "Soloists" => single(&t.soloists),
         "Chorus" => single(&t.chorus),
@@ -2058,12 +2465,79 @@ fn sort_album_tracks(tracks: &mut [&Track]) {
     });
 }
 
+pub fn format_album_title(
+    album: &str,
+    artist: &str,
+    year: Option<i32>,
+    bits: u16,
+    sample_rate: u32,
+    format_name: &str,
+    cfg: &AppConfig,
+) -> String {
+    if !cfg.album_title_template.trim().is_empty() {
+        let khz = if sample_rate % 1000 == 0 {
+            format!("{}", sample_rate / 1000)
+        } else {
+            format!("{:.1}", sample_rate as f64 / 1000.0)
+        };
+        let year_str = year.map(|y| y.to_string()).unwrap_or_default();
+        let rendered = cfg
+            .album_title_template
+            .replace("{album}", album)
+            .replace("{artist}", artist)
+            .replace("{album_artist}", artist)
+            .replace("{year}", &year_str)
+            .replace("{bits}", &bits.to_string())
+            .replace("{khz}", &khz)
+            .replace("{rate}", &sample_rate.to_string())
+            .replace("{format}", format_name);
+        return clean_template_output(&rendered, album);
+    }
+    if cfg.album_with_artist && !artist.is_empty() {
+        format!("{album} - {artist}")
+    } else {
+        album.to_string()
+    }
+}
+
 pub fn format_track_title(
     t: &Track,
     is_album_view: bool,
     cfg: &AppConfig,
     cp: &ControlPointPolicy,
 ) -> String {
+    if !cfg.track_title_template.trim().is_empty() {
+        let khz = if t.sample_rate % 1000 == 0 {
+            format!("{}", t.sample_rate / 1000)
+        } else {
+            format!("{:.1}", t.sample_rate as f64 / 1000.0)
+        };
+        let tr = t.track_number.map(|n| n.to_string()).unwrap_or_default();
+        let tr02 = t.track_number.map(|n| format!("{n:02}")).unwrap_or_default();
+        let disc = t.disc_number.map(|n| n.to_string()).unwrap_or_default();
+        let year = t.year.map(|y| y.to_string()).unwrap_or_default();
+        let rendered = cfg
+            .track_title_template
+            .replace("{title}", &t.title)
+            .replace("{artist}", &t.artist)
+            .replace("{album_artist}", &t.album_artist)
+            .replace("{album}", &t.album)
+            .replace("{year}", &year)
+            .replace("{track:02}", &tr02)
+            .replace("{track}", &tr)
+            .replace("{disc}", &disc)
+            .replace("{disc_subtitle}", &t.disc_subtitle)
+            .replace("{movement}", &t.movement)
+            .replace("{composer}", &t.composer)
+            .replace("{genre}", &t.genre)
+            .replace("{format}", t.format.display_type())
+            .replace("{bits}", &t.bits_per_sample.to_string())
+            .replace("{khz}", &khz)
+            .replace("{rate}", &t.sample_rate.to_string())
+            .replace("{channels}", &t.channels.to_string());
+        return clean_template_output(&rendered, &t.title);
+    }
+
     let mut out = t.title.clone();
     if is_album_view && cfg.va_artist_prefix && t.compilation && !cp.no_front_artist {
         out = format!("{} - {out}", t.artist);
@@ -2081,4 +2555,367 @@ pub fn format_track_title(
         }
     }
     out
+}
+
+fn clean_template_output(s: &str, fallback: &str) -> String {
+    let mut out = s
+        .replace("[]", "")
+        .replace("()", "")
+        .replace(" -  ", " ")
+        .trim()
+        .to_string();
+    while out.contains("  ") {
+        out = out.replace("  ", " ");
+    }
+    if out.is_empty() {
+        fallback.to_string()
+    } else {
+        out
+    }
+}
+
+/// Full UPnP ContentDirectory Search supporting Albums, Artists, Composers, Genres, Playlists, and Tracks.
+#[allow(clippy::too_many_arguments)]
+pub fn search_upnp(
+    criteria: &str,
+    sort_criteria: &str,
+    start_index: usize,
+    requested_count: usize,
+    index: &LibraryIndex,
+    cfg: &AppConfig,
+    cp: &ControlPointPolicy,
+    user_images_dir: Option<&Path>,
+) -> BrowseResult {
+    if cp.no_browse {
+        return BrowseResult {
+            entries: Vec::new(),
+            total_matches: 0,
+        };
+    }
+
+    let parsed = parse_search_query(criteria);
+    let mut entries: Vec<BrowseEntry> = match parsed.target_class {
+        SearchClass::Album => search_album_containers(index, &parsed.clauses, cfg),
+        SearchClass::Artist => search_artist_containers(index, &parsed.clauses, cfg),
+        SearchClass::Composer => search_composer_containers(index, &parsed.clauses, cfg),
+        SearchClass::Genre => search_genre_containers(index, &parsed.clauses, cfg),
+        SearchClass::Playlist => search_playlist_containers(index, &parsed.clauses),
+        SearchClass::Track | SearchClass::Any => index
+            .tracks
+            .iter()
+            .filter(|t| parsed.clauses.is_empty() || matches_track_clauses(t, &parsed.clauses))
+            .take(2000)
+            .map(|t| BrowseEntry::AudioTrack {
+                id: ObjectRef::Track {
+                    id: t.id,
+                    stream_override: None,
+                }
+                .encode(),
+                parent_id: "0".to_string(),
+                display_title: format_track_title(t, false, cfg, cp),
+                track: t.clone(),
+                stream_override: None,
+            })
+            .collect(),
+    };
+
+    decorate_container_icons(&mut entries, cfg, user_images_dir);
+    if !sort_criteria.trim().is_empty() {
+        apply_sort_criteria(&mut entries, sort_criteria);
+    }
+
+    let total = entries.len();
+    let take = if requested_count == 0 { total } else { requested_count };
+    let page = entries.into_iter().skip(start_index).take(take).collect();
+    BrowseResult {
+        entries: page,
+        total_matches: total,
+    }
+}
+
+fn eval_container_clauses<F: Fn(&SearchClause) -> bool>(clauses: &[SearchClause], f: F) -> bool {
+    if clauses.is_empty() {
+        return true;
+    }
+    let mut acc = true;
+    for (idx, c) in clauses.iter().enumerate() {
+        let hit = f(c);
+        if idx == 0 {
+            acc = hit;
+        } else if c.join_or {
+            acc = acc || hit;
+        } else {
+            acc = acc && hit;
+        }
+    }
+    acc
+}
+
+fn search_album_containers(
+    index: &LibraryIndex,
+    clauses: &[SearchClause],
+    cfg: &AppConfig,
+) -> Vec<BrowseEntry> {
+    let mut map: HashMap<
+        (String, String),
+        (usize, Option<i32>, Option<String>, u16, u32, &'static str, Vec<&Track>),
+    > = HashMap::new();
+    for t in &index.tracks {
+        let e = map
+            .entry((t.album_artist.clone(), t.album.clone()))
+            .or_insert_with(|| {
+                (
+                    0,
+                    t.year,
+                    t.art_hash.clone(),
+                    t.bits_per_sample,
+                    t.sample_rate,
+                    t.format.display_type(),
+                    Vec::new(),
+                )
+            });
+        e.0 += 1;
+        if e.2.is_none() && t.art_hash.is_some() {
+            e.2 = t.art_hash.clone();
+        }
+        e.6.push(t);
+    }
+
+    let mut out: Vec<BrowseEntry> = map
+        .into_iter()
+        .filter(|((aa, alb), (_, _, _, _, _, _, tracks))| {
+            eval_container_clauses(clauses, |c| match c.field.as_str() {
+                "dc:title" | "upnp:album" => {
+                    eval_text_match(alb, c.op, &c.value)
+                        || tracks.iter().any(|t| {
+                            !t.disc_subtitle.is_empty()
+                                && eval_text_match(&t.disc_subtitle, c.op, &c.value)
+                        })
+                }
+                "upnp:artist" | "dc:creator" | "upnp:albumartist" => {
+                    eval_text_match(aa, c.op, &c.value)
+                        || tracks.iter().any(|t| {
+                            eval_text_match(&t.artist, c.op, &c.value)
+                                || t.artists.iter().any(|a| eval_text_match(a, c.op, &c.value))
+                        })
+                }
+                "upnp:genre" => tracks.iter().any(|t| {
+                    eval_text_match(&t.genre, c.op, &c.value)
+                        || t.genres.iter().any(|g| eval_text_match(g, c.op, &c.value))
+                }),
+                "upnp:composer" => tracks.iter().any(|t| {
+                    eval_text_match(&t.composer, c.op, &c.value)
+                        || t.composers.iter().any(|x| eval_text_match(x, c.op, &c.value))
+                }),
+                _ => eval_text_match(alb, c.op, &c.value) || eval_text_match(aa, c.op, &c.value),
+            })
+        })
+        .map(|((aa, alb), (cnt, yr, art, bits, sr, fmt, _))| {
+            let filters = vec![
+                BrowseFilter {
+                    field: "Album Artist".to_string(),
+                    value: aa.clone(),
+                    exclude: false,
+                },
+                BrowseFilter {
+                    field: "Album".to_string(),
+                    value: alb.clone(),
+                    exclude: false,
+                },
+            ];
+            let title = format_album_title(&alb, &aa, yr, bits, sr, fmt, cfg);
+            BrowseEntry::Container {
+                id: ObjectRef::TreeValue {
+                    path: Vec::new(),
+                    filters,
+                    stream_override: None,
+                }
+                .encode(),
+                parent_id: "0".to_string(),
+                title,
+                upnp_class: "object.container.album.musicAlbum",
+                child_count: cnt,
+                art_hash: art,
+                icon_path: None,
+                artist: Some(aa),
+                album: Some(alb),
+                genre: None,
+                year: yr,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| entry_title(a).to_lowercase().cmp(&entry_title(b).to_lowercase()));
+    out
+}
+
+fn search_artist_containers(
+    index: &LibraryIndex,
+    clauses: &[SearchClause],
+    cfg: &AppConfig,
+) -> Vec<BrowseEntry> {
+    let mut map: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    for t in &index.tracks {
+        let mut names: Vec<&str> = Vec::new();
+        if !t.album_artists.is_empty() {
+            names.extend(t.album_artists.iter().map(String::as_str));
+        } else if !t.album_artist.is_empty() {
+            names.push(&t.album_artist);
+        }
+        for a in &t.artists {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(a)) {
+                names.push(a.as_str());
+            }
+        }
+        for n in names {
+            if n.trim().is_empty() {
+                continue;
+            }
+            let e = map.entry(n.to_string()).or_insert((0, t.art_hash.clone()));
+            e.0 += 1;
+            if e.1.is_none() && t.art_hash.is_some() {
+                e.1 = t.art_hash.clone();
+            }
+        }
+    }
+    let mut out: Vec<BrowseEntry> = map
+        .into_iter()
+        .filter(|(name, _)| eval_container_clauses(clauses, |c| eval_text_match(name, c.op, &c.value)))
+        .map(|(name, (cnt, art))| {
+            let filters = vec![BrowseFilter {
+                field: "Artist".to_string(),
+                value: name.clone(),
+                exclude: false,
+            }];
+            mk_container(
+                ObjectRef::TreeValue {
+                    path: Vec::new(),
+                    filters,
+                    stream_override: None,
+                }
+                .encode(),
+                "0".to_string(),
+                name,
+                "object.container.person.musicArtist",
+                cnt,
+                if cfg.upstream_artwork { art } else { None },
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| entry_title(a).to_lowercase().cmp(&entry_title(b).to_lowercase()));
+    out
+}
+
+fn search_composer_containers(
+    index: &LibraryIndex,
+    clauses: &[SearchClause],
+    cfg: &AppConfig,
+) -> Vec<BrowseEntry> {
+    let mut map: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    for t in &index.tracks {
+        let vals: Vec<&str> = if !t.composers.is_empty() {
+            t.composers.iter().map(String::as_str).collect()
+        } else if !t.composer.is_empty() {
+            vec![t.composer.as_str()]
+        } else {
+            Vec::new()
+        };
+        for c in vals {
+            let e = map.entry(c.to_string()).or_insert((0, t.art_hash.clone()));
+            e.0 += 1;
+        }
+    }
+    let mut out: Vec<BrowseEntry> = map
+        .into_iter()
+        .filter(|(name, _)| eval_container_clauses(clauses, |c| eval_text_match(name, c.op, &c.value)))
+        .map(|(name, (cnt, art))| {
+            mk_container(
+                ObjectRef::TreeValue {
+                    path: Vec::new(),
+                    filters: vec![BrowseFilter {
+                        field: "Composer".to_string(),
+                        value: name.clone(),
+                        exclude: false,
+                    }],
+                    stream_override: None,
+                }
+                .encode(),
+                "0".to_string(),
+                name,
+                "object.container.person.musicArtist",
+                cnt,
+                if cfg.upstream_artwork { art } else { None },
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| entry_title(a).to_lowercase().cmp(&entry_title(b).to_lowercase()));
+    out
+}
+
+fn search_genre_containers(
+    index: &LibraryIndex,
+    clauses: &[SearchClause],
+    cfg: &AppConfig,
+) -> Vec<BrowseEntry> {
+    let mut map: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    for t in &index.tracks {
+        let vals: Vec<&str> = if !t.genres.is_empty() {
+            t.genres.iter().map(String::as_str).collect()
+        } else if !t.genre.is_empty() {
+            vec![t.genre.as_str()]
+        } else {
+            Vec::new()
+        };
+        for g in vals {
+            let e = map.entry(g.to_string()).or_insert((0, t.art_hash.clone()));
+            e.0 += 1;
+        }
+    }
+    let mut out: Vec<BrowseEntry> = map
+        .into_iter()
+        .filter(|(name, _)| eval_container_clauses(clauses, |c| eval_text_match(name, c.op, &c.value)))
+        .map(|(name, (cnt, art))| {
+            mk_container(
+                ObjectRef::TreeValue {
+                    path: Vec::new(),
+                    filters: vec![BrowseFilter {
+                        field: "Genre".to_string(),
+                        value: name.clone(),
+                        exclude: false,
+                    }],
+                    stream_override: None,
+                }
+                .encode(),
+                "0".to_string(),
+                name,
+                "object.container.genre.musicGenre",
+                cnt,
+                if cfg.upstream_artwork { art } else { None },
+            )
+        })
+        .collect();
+    out.sort_by(|a, b| entry_title(a).to_lowercase().cmp(&entry_title(b).to_lowercase()));
+    out
+}
+
+fn search_playlist_containers(index: &LibraryIndex, clauses: &[SearchClause]) -> Vec<BrowseEntry> {
+    index
+        .playlists
+        .iter()
+        .enumerate()
+        .filter(|(_, pl)| eval_container_clauses(clauses, |c| eval_text_match(&pl.name, c.op, &c.value)))
+        .map(|(i, pl)| {
+            mk_container(
+                ObjectRef::Playlist {
+                    index: i,
+                    stream_override: None,
+                }
+                .encode(),
+                "0".to_string(),
+                pl.name.clone(),
+                "object.container.playlistContainer",
+                pl.track_ids.len(),
+                None,
+            )
+        })
+        .collect()
 }

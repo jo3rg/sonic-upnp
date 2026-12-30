@@ -185,6 +185,7 @@
     renderFolders();
     renderStreamFormats();
     renderIncludeFormats();
+    renderSmartFolders();
     renderInstances();
 
     $("cfg-name").value = gConfig.friendly_name || "";
@@ -193,6 +194,7 @@
     $("cfg-watch").checked = !!gConfig.watch_folders;
     $("cfg-interval").value = gConfig.rescan_interval_mins || 0;
     $("cfg-the").value = gConfig.the_handling;
+    $("cfg-sort-articles").value = gConfig.sort_ignore_articles ?? "The, A, An";
     $("cfg-multidisc").value = gConfig.multi_disc_handling;
     $("cfg-album-folder").value = gConfig.album_defined_by_folder;
     $("cfg-fill-aa").checked = !!gConfig.fill_missing_album_artist;
@@ -200,9 +202,16 @@
     $("cfg-combine-artists").checked = !!gConfig.combine_similar_artists;
     $("cfg-tpe2-orch").checked = !!gConfig.tpe2_as_orchestra;
     $("cfg-db-fields").value = gConfig.database_fields || "";
+    $("cfg-playlist-remaps").value = gConfig.playlist_path_remaps || "";
 
     $("cfg-sort-tag").value = gConfig.sort_tag_handling;
     $("cfg-az").value = gConfig.a_to_z_grouping;
+    $("cfg-auto-az").value = gConfig.auto_az_threshold || 0;
+    $("cfg-album-tpl").value = gConfig.album_title_template || "";
+    $("cfg-track-tpl").value = gConfig.track_title_template || "";
+    $("cfg-smart-shuffle").checked = gConfig.smart_shuffle_enabled !== false;
+    $("cfg-shuffle-spacing").value = gConfig.smart_shuffle_artist_spacing ?? 4;
+    $("cfg-shuffle-weight").value = gConfig.smart_shuffle_unplayed_weight ?? 2.5;
     $("cfg-track-prefix").checked = !!gConfig.track_num_prefix;
     $("cfg-va-prefix").checked = !!gConfig.va_artist_prefix;
     $("cfg-title-artist").checked = !!gConfig.title_with_artist;
@@ -317,6 +326,91 @@
     }
   }
 
+  function renderSmartFolders() {
+    const tb = $("smart-folders-tbody");
+    tb.innerHTML = "";
+    gConfig.smart_folders = gConfig.smart_folders || [];
+    if (!gConfig.smart_folders.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "muted small";
+      td.textContent = "No custom smart folders yet. Click “+ Add smart folder” to create one.";
+      tr.appendChild(td);
+      tb.appendChild(tr);
+      return;
+    }
+    gConfig.smart_folders.forEach((sf, idx) => {
+      const tr = document.createElement("tr");
+
+      const tdName = document.createElement("td");
+      const inpName = document.createElement("input");
+      inpName.type = "text";
+      inpName.value = sf.name || "";
+      inpName.setAttribute("aria-label", "Smart folder name");
+      inpName.addEventListener("input", () => { sf.name = inpName.value; });
+      tdName.appendChild(inpName);
+
+      const tdQuery = document.createElement("td");
+      const inpQuery = document.createElement("input");
+      inpQuery.type = "text";
+      inpQuery.className = "mono";
+      inpQuery.value = sf.query || "";
+      inpQuery.placeholder = "genre:Jazz bits>=24 !album:Live";
+      inpQuery.setAttribute("aria-label", "Smart folder rule query");
+      inpQuery.addEventListener("input", () => { sf.query = inpQuery.value; });
+      tdQuery.appendChild(inpQuery);
+
+      const tdView = document.createElement("td");
+      const selView = document.createElement("select");
+      selView.setAttribute("aria-label", "Smart folder view mode");
+      for (const [val, lbl] of [["tracks", "Tracks"], ["albums", "Albums"], ["shuffle", "Smart Shuffle"]]) {
+        const o = document.createElement("option");
+        o.value = val;
+        o.textContent = lbl;
+        o.selected = (sf.view_mode || "tracks") === val;
+        selView.appendChild(o);
+      }
+      selView.addEventListener("change", () => { sf.view_mode = selView.value; });
+      tdView.appendChild(selView);
+
+      const tdLim = document.createElement("td");
+      const inpLim = document.createElement("input");
+      inpLim.type = "number";
+      inpLim.min = "10";
+      inpLim.max = "500";
+      inpLim.value = String(sf.limit || 250);
+      inpLim.setAttribute("aria-label", "Smart folder limit");
+      inpLim.addEventListener("input", () => { sf.limit = Math.max(10, Number(inpLim.value) || 250); });
+      tdLim.appendChild(inpLim);
+
+      const tdDel = document.createElement("td");
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-quiet btn-sm";
+      del.textContent = "Remove";
+      del.addEventListener("click", () => {
+        gConfig.smart_folders.splice(idx, 1);
+        renderSmartFolders();
+      });
+      tdDel.appendChild(del);
+
+      tr.append(tdName, tdQuery, tdView, tdLim, tdDel);
+      tb.appendChild(tr);
+    });
+  }
+
+  $("sf-add").addEventListener("click", () => {
+    gConfig.smart_folders = gConfig.smart_folders || [];
+    gConfig.smart_folders.push({
+      name: "New Smart Folder",
+      query: "hires plays==0",
+      view_mode: "shuffle",
+      limit: 200,
+    });
+    renderSmartFolders();
+  });
+
   function collectConfigFromForm() {
     gConfig.friendly_name = $("cfg-name").value.trim() || "Sonic UPnP";
     gConfig.upnp_port = Number($("cfg-upnp-port").value) || 26126;
@@ -324,6 +418,7 @@
     gConfig.watch_folders = $("cfg-watch").checked;
     gConfig.rescan_interval_mins = Math.max(0, Number($("cfg-interval").value) || 0);
     gConfig.the_handling = $("cfg-the").value;
+    gConfig.sort_ignore_articles = $("cfg-sort-articles").value.trim() || "The";
     gConfig.multi_disc_handling = $("cfg-multidisc").value;
     gConfig.album_defined_by_folder = $("cfg-album-folder").value;
     gConfig.fill_missing_album_artist = $("cfg-fill-aa").checked;
@@ -331,12 +426,19 @@
     gConfig.combine_similar_artists = $("cfg-combine-artists").checked;
     gConfig.tpe2_as_orchestra = $("cfg-tpe2-orch").checked;
     gConfig.database_fields = $("cfg-db-fields").value;
+    gConfig.playlist_path_remaps = $("cfg-playlist-remaps").value;
     gConfig.include_formats = Array.from(document.querySelectorAll("[data-include-ext]:checked")).map(
       (el) => el.dataset.includeExt
     );
 
     gConfig.sort_tag_handling = $("cfg-sort-tag").value;
     gConfig.a_to_z_grouping = $("cfg-az").value;
+    gConfig.auto_az_threshold = Math.max(0, Number($("cfg-auto-az").value) || 0);
+    gConfig.album_title_template = $("cfg-album-tpl").value;
+    gConfig.track_title_template = $("cfg-track-tpl").value;
+    gConfig.smart_shuffle_enabled = $("cfg-smart-shuffle").checked;
+    gConfig.smart_shuffle_artist_spacing = Math.max(0, Math.min(20, Number($("cfg-shuffle-spacing").value) || 0));
+    gConfig.smart_shuffle_unplayed_weight = Math.max(1, Math.min(10, Number($("cfg-shuffle-weight").value) || 2.5));
     gConfig.track_num_prefix = $("cfg-track-prefix").checked;
     gConfig.va_artist_prefix = $("cfg-va-prefix").checked;
     gConfig.title_with_artist = $("cfg-title-artist").checked;
@@ -411,14 +513,73 @@
     wrap.appendChild(buildTreeUl(gBrowseNodes));
   }
 
+  let gDragNode = null;
+
+  function isDescendant(parentNode, candidate) {
+    if (!parentNode || !parentNode.children) return false;
+    for (const ch of parentNode.children) {
+      if (ch === candidate || isDescendant(ch, candidate)) return true;
+    }
+    return false;
+  }
+
   function buildTreeUl(list) {
     const ul = document.createElement("ul");
     list.forEach((node, idx) => {
       const li = document.createElement("li");
       const row = document.createElement("div");
       row.className = "tree-row";
+      row.draggable = true;
+
+      const handle = document.createElement("span");
+      handle.className = "drag-handle";
+      handle.title = "Drag to reorder or nest";
+      handle.textContent = "⋮⋮";
+
+      row.addEventListener("dragstart", (ev) => {
+        gDragNode = { list, idx, node };
+        row.classList.add("is-dragging");
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", node.name || "");
+      });
+      row.addEventListener("dragend", () => {
+        row.classList.remove("is-dragging");
+        document.querySelectorAll(".drag-over-before,.drag-over-inside").forEach((el) => {
+          el.classList.remove("drag-over-before", "drag-over-inside");
+        });
+        gDragNode = null;
+      });
+      row.addEventListener("dragover", (ev) => {
+        if (!gDragNode || gDragNode.node === node || isDescendant(gDragNode.node, node)) return;
+        ev.preventDefault();
+        const rect = row.getBoundingClientRect();
+        const nest = ev.clientX - rect.left > rect.width * 0.55;
+        row.classList.toggle("drag-over-inside", nest);
+        row.classList.toggle("drag-over-before", !nest);
+      });
+      row.addEventListener("dragleave", () => {
+        row.classList.remove("drag-over-before", "drag-over-inside");
+      });
+      row.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        if (!gDragNode || gDragNode.node === node || isDescendant(gDragNode.node, node)) return;
+        const rect = row.getBoundingClientRect();
+        const nest = ev.clientX - rect.left > rect.width * 0.55;
+        const src = gDragNode;
+        const moved = src.list.splice(src.idx, 1)[0];
+        if (nest) {
+          node.children = node.children || [];
+          node.children.push(moved);
+        } else {
+          const targetIdx = list.indexOf(node);
+          list.splice(targetIdx >= 0 ? targetIdx : list.length, 0, moved);
+        }
+        gDragNode = null;
+        renderBrowseTree();
+      });
 
       const sel = document.createElement("select");
+      sel.setAttribute("aria-label", "Browse container category");
       const opts = gBrowseOptions.includes(node.name) ? gBrowseOptions : [node.name, ...gBrowseOptions];
       for (const optName of opts) {
         const o = document.createElement("option");
@@ -474,7 +635,7 @@
         renderBrowseTree();
       });
 
-      row.append(sel, azLabel, tlLabel, upBtn, downBtn, addChildBtn, delBtn);
+      row.append(handle, sel, azLabel, tlLabel, upBtn, downBtn, addChildBtn, delBtn);
       li.appendChild(row);
       if (node.children && node.children.length > 0) {
         li.appendChild(buildTreeUl(node.children));
@@ -644,6 +805,27 @@
         refreshStatus();
       }
     );
+  });
+
+  $("btn-wiim-preset").addEventListener("click", () => {
+    const preset = [
+      "=WiiM",
+      "[Transcode:wma=flac]",
+      "[Transcode:ape=flac]",
+      "[Transcode:tak=flac]",
+      "[Transcode:shn=flac]",
+      "[Transcode:dsf=dop]",
+      "[Transcode:dff=dop]",
+      "[MaxFreq:192000]",
+      "[MaxBits:24]",
+    ].join("\n");
+    const el = $("cfg-cp-overrides");
+    if (!el.value.includes("=WiiM")) {
+      el.value = (el.value.trim() ? el.value.trimEnd() + "\n\n" : "") + preset + "\n";
+      showBanner("Added WiiM Ultra per-format transcode profile. Click Save rules to apply.", "ok");
+    } else {
+      showBanner("A =WiiM profile already exists in Control Point Overrides.", "ok");
+    }
   });
 
   $("btn-reset-overrides").addEventListener("click", async () => {

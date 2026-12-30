@@ -1,6 +1,4 @@
-use crate::browse::{
-    BrowseEntry, ObjectRef, apply_sort_criteria, browse_object, format_track_title,
-};
+use crate::browse::{browse_object, search_upnp};
 use crate::icons::render_category_icon_png;
 use crate::model::AudioFormat;
 use crate::rules::{evaluate_cp_overrides, is_control_point_allowed};
@@ -243,7 +241,7 @@ async fn post_content_directory(
         "GetSearchCapabilities" => soap_envelope(
             service,
             "GetSearchCapabilities",
-            "<SearchCaps>dc:title,upnp:artist,upnp:album,upnp:genre,upnp:composer,upnp:class</SearchCaps>",
+            "<SearchCaps>dc:title,dc:creator,upnp:artist,upnp:albumArtist,upnp:album,upnp:genre,upnp:composer,upnp:class</SearchCaps>",
         ),
         "GetSortCapabilities" => soap_envelope(
             service,
@@ -310,36 +308,26 @@ async fn post_content_directory(
                 .unwrap_or(200);
             let sort_criteria = extract_xml_tag(&body, "SortCriteria").unwrap_or_default();
             let index = state.index.load();
-            let all_hits = index.search_tracks(&criteria, 2000);
-            let mut entries: Vec<BrowseEntry> = all_hits
-                .into_iter()
-                .map(|t| BrowseEntry::AudioTrack {
-                    id: ObjectRef::Track {
-                        id: t.id,
-                        stream_override: None,
-                    }
-                    .encode(),
-                    parent_id: "0".to_string(),
-                    display_title: format_track_title(t, false, &cfg, &cp_policy),
-                    track: t.clone(),
-                    stream_override: None,
-                })
-                .collect();
-            if !sort_criteria.trim().is_empty() {
-                apply_sort_criteria(&mut entries, &sort_criteria);
-            }
-            let total = entries.len();
-            let take = if req_cnt == 0 { total } else { req_cnt };
-            let page: Vec<BrowseEntry> = entries.into_iter().skip(start_idx).take(take).collect();
+            let res = search_upnp(
+                &criteria,
+                &sort_criteria,
+                start_idx,
+                req_cnt,
+                &index,
+                &cfg,
+                &cp_policy,
+                Some(&state.paths.user_images_dir),
+            );
             let base = base_url_from_headers(&headers, &state);
-            let didl = render_didl_lite(&page, &base, &cfg, &cp_policy);
+            let didl = render_didl_lite(&res.entries, &base, &cfg, &cp_policy);
             soap_envelope(
                 service,
                 "Search",
                 &format!(
-                    "<Result>{}</Result><NumberReturned>{}</NumberReturned><TotalMatches>{total}</TotalMatches><UpdateID>{update_id}</UpdateID>",
+                    "<Result>{}</Result><NumberReturned>{}</NumberReturned><TotalMatches>{}</TotalMatches><UpdateID>{update_id}</UpdateID>",
                     xml_escape(&didl),
-                    page.len()
+                    res.entries.len(),
+                    res.total_matches
                 ),
             )
         }
@@ -518,7 +506,7 @@ async fn serve_content(
             if method == Method::HEAD {
                 return (StatusCode::OK, resp_headers, Body::empty()).into_response();
             }
-            if let Ok(mut child) = spawn_ffmpeg_transcode(&ffmpeg, &track, mode, &cfg) {
+            if let Ok(mut child) = spawn_ffmpeg_transcode(&ffmpeg, &track, mode, &cfg, &cp_policy) {
                 if let Some(stdout) = child.stdout.take() {
                     tokio::spawn(async move {
                         let _ = child.wait().await;

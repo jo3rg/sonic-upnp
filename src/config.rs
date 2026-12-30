@@ -38,6 +38,12 @@ Additional\\Top Albums\r\n\
 Additional\\Top Tracks\r\n\
 Additional\\Least Played Albums\r\n\
 Additional\\Least Played Tracks\r\n\
+Additional\\Never Played\r\n\
+Additional\\Forgotten Gems\r\n\
+Additional\\Recently Added (30 Days)\r\n\
+Additional\\Recently Added (90 Days)\r\n\
+Additional\\Hi-Res Audio\r\n\
+Additional\\Smart Folders\r\n\
 Additional\\Jukebox Track Selection\r\n\
 Additional\\Jukebox Album Selection\r\n\
 Additional\\Album Artist / Album{_a_to_z_}{_no_track_list_}\r\n\
@@ -100,6 +106,8 @@ pub const BROWSE_OPTIONS: &[&str] = &[
     "Album by Artist",
     "Composer / Work",
     "Work",
+    "Movement",
+    "Disc Subtitle",
     "Encoder",
     "Encoded by",
     "Encoder Settings",
@@ -117,6 +125,12 @@ pub const BROWSE_OPTIONS: &[&str] = &[
     "Top Tracks",
     "Least Played Albums",
     "Least Played Tracks",
+    "Never Played",
+    "Forgotten Gems",
+    "Recently Added (30 Days)",
+    "Recently Added (90 Days)",
+    "Hi-Res Audio",
+    "Smart Folders",
     "Jukebox Track Selection",
     "Jukebox Album Selection",
     "Playlists",
@@ -238,6 +252,32 @@ pub enum ArtConvertFormat {
     Webp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmartViewMode {
+    Tracks,
+    Albums,
+    Shuffle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartFolderRule {
+    pub name: String,
+    pub query: String,
+    #[serde(default = "default_smart_view_mode")]
+    pub view_mode: SmartViewMode,
+    #[serde(default = "default_smart_limit")]
+    pub limit: usize,
+}
+
+fn default_smart_view_mode() -> SmartViewMode {
+    SmartViewMode::Tracks
+}
+
+fn default_smart_limit() -> usize {
+    250
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubInstanceConfig {
     pub id: u32,
@@ -262,11 +302,13 @@ pub struct AppConfig {
 
     pub media_folders: Vec<String>,
     pub playlist_folders: Vec<String>,
+    pub playlist_path_remaps: String,
 
     // Indexing settings
     pub watch_folders: bool,
     pub rescan_interval_mins: u32,
     pub the_handling: TheHandling,
+    pub sort_ignore_articles: String,
     pub combine_similar_artists: bool,
     pub multi_disc_handling: MultiDiscHandling,
     pub fill_missing_album_artist: bool,
@@ -293,8 +335,15 @@ pub struct AppConfig {
     pub show_all_and_shuffle: bool,
     pub contributing_artists_with_main: bool,
     pub a_to_z_grouping: AToZGrouping,
+    pub auto_az_threshold: usize,
     pub hide_albums_max_tracks: usize,
     pub dynamic_playlist_count: usize,
+    pub smart_shuffle_enabled: bool,
+    pub smart_shuffle_artist_spacing: usize,
+    pub smart_shuffle_unplayed_weight: f32,
+    pub album_title_template: String,
+    pub track_title_template: String,
+    pub smart_folders: Vec<SmartFolderRule>,
 
     // Audio streaming, transcoding & ReplayGain DSP
     pub stream_formats: BTreeMap<String, StreamMode>,
@@ -353,9 +402,11 @@ impl Default for AppConfig {
             bind_addr: "0.0.0.0".to_string(),
             media_folders: detected,
             playlist_folders: Vec::new(),
+            playlist_path_remaps: String::new(),
             watch_folders: true,
             rescan_interval_mins: 0,
             the_handling: TheHandling::Smart,
+            sort_ignore_articles: "The, A, An".to_string(),
             combine_similar_artists: true,
             multi_disc_handling: MultiDiscHandling::CombineAsOne,
             fill_missing_album_artist: true,
@@ -378,8 +429,28 @@ impl Default for AppConfig {
             show_all_and_shuffle: true,
             contributing_artists_with_main: false,
             a_to_z_grouping: AToZGrouping::Single,
+            auto_az_threshold: 0,
             hide_albums_max_tracks: 0,
             dynamic_playlist_count: 200,
+            smart_shuffle_enabled: true,
+            smart_shuffle_artist_spacing: 4,
+            smart_shuffle_unplayed_weight: 2.5,
+            album_title_template: String::new(),
+            track_title_template: String::new(),
+            smart_folders: vec![
+                SmartFolderRule {
+                    name: "Hi-Res Unplayed".to_string(),
+                    query: "bits>=24 plays==0".to_string(),
+                    view_mode: SmartViewMode::Shuffle,
+                    limit: 200,
+                },
+                SmartFolderRule {
+                    name: "Lossless Albums".to_string(),
+                    query: "format:flac !album:Live".to_string(),
+                    view_mode: SmartViewMode::Albums,
+                    limit: 250,
+                },
+            ],
             stream_formats,
             replaygain_mode: ReplayGainMode::Off,
             replaygain_24bit: true,

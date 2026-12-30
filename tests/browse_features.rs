@@ -1,9 +1,17 @@
-use sonic_upnp::browse::{BrowseEntry, ObjectRef, az_bucket_for, browse_object, parse_browse_tree};
-use sonic_upnp::config::{AToZGrouping, AppConfig, DEFAULT_BROWSE_TREE_TEXT, StreamMode};
+use sonic_upnp::browse::{
+    BrowseEntry, ObjectRef, az_bucket_for, browse_object, format_album_title, format_track_title,
+    parse_browse_tree, search_upnp, smart_shuffle_tracks,
+};
+use sonic_upnp::config::{
+    AToZGrouping, AppConfig, DEFAULT_BROWSE_TREE_TEXT, SmartFolderRule, SmartViewMode, StreamMode,
+};
 use sonic_upnp::index::{LibraryIndex, LivePlayCounters};
 use sonic_upnp::model::{AudioFormat, Playlist, Track};
 use sonic_upnp::radio::{RadioStation, parse_opml_audio_outlines};
-use sonic_upnp::rules::{ControlPointPolicy, ExclusionRules};
+use sonic_upnp::rules::{
+    ControlPointPolicy, ExclusionRules, evaluate_cp_overrides, matches_smart_query,
+};
+use sonic_upnp::scanner::{move_article_to_suffix, remap_playlist_entry};
 use sonic_upnp::transcode::{EffectiveStream, resolve_stream_mode};
 use std::collections::BTreeMap;
 use std::fs;
@@ -44,6 +52,8 @@ fn sample_track(id: u64, title: &str, artist: &str, album: &str, genre: &str, ye
         conductors: vec!["Herbert von Karajan".to_string()],
         genres: vec![genre.to_string()],
         styles: vec!["Acoustic".to_string()],
+        disc_subtitle: "Studio Session".to_string(),
+        movement: "I. Allegro".to_string(),
         orchestra: "Berliner Philharmoniker".to_string(),
         soloists: artist.to_string(),
         chorus: String::new(),
@@ -220,4 +230,124 @@ fn full_browse_tree_and_dynamic_browsing() {
     assert_eq!(parsed_opml.len(), 1);
     assert_eq!(parsed_opml[0].name, "FIP Radio (France)");
     assert_eq!(parsed_opml[0].bitrate, 192);
+}
+
+#[test]
+fn wave1_wiim_features_container_search_smart_shuffle_templates_and_remaps() {
+    let now = chrono::Utc::now().timestamp();
+    let tracks = vec![
+        sample_track(1, "Aria", "Glenn Gould", "Goldberg 1981", "Classical", 1981, AudioFormat::Flac, 96_000, 24, now - 5 * 86_400, 12),
+        sample_track(2, "So What", "Miles Davis", "Kind of Blue", "Jazz", 1959, AudioFormat::Dsf, 2_822_400, 1, now - 10 * 86_400, 0),
+        sample_track(3, "Time", "Pink Floyd", "Dark Side", "Rock", 1973, AudioFormat::Flac, 44_100, 16, now - 200 * 86_400, 0),
+        sample_track(4, "Money", "Pink Floyd", "Dark Side", "Rock", 1973, AudioFormat::Wma, 44_100, 16, now - 200 * 86_400, 5),
+        sample_track(5, "Blue in Green", "Miles Davis", "Kind of Blue", "Jazz", 1959, AudioFormat::Flac, 192_000, 24, now - 2 * 86_400, 0),
+    ];
+    let playlists = vec![Playlist {
+        name: "Late Night Jazz".to_string(),
+        path: "/share/Music/jazz.m3u".to_string(),
+        track_ids: vec![2, 5],
+    }];
+    let idx = LibraryIndex::build(tracks, playlists, 1, 1);
+    let counters = LivePlayCounters::new(1);
+    let mut cfg = AppConfig::default();
+    cfg.smart_folders = vec![SmartFolderRule {
+        name: "Hi-Res Unplayed Jazz".to_string(),
+        query: "genre:Jazz hires plays==0 !album:Live".to_string(),
+        view_mode: SmartViewMode::Tracks,
+        limit: 50,
+    }];
+    let cp = ControlPointPolicy::default();
+
+    // 1. UPnP Container Search: Albums, Artists, Playlists (WiiM Home search tabs)
+    let alb_res = search_upnp(
+        r#"upnp:class derivedfrom "object.container.album.musicAlbum" and (dc:title contains "Kind" or upnp:artist contains "Miles")"#,
+        "",
+        0,
+        20,
+        &idx,
+        &cfg,
+        &cp,
+        None,
+    );
+    assert_eq!(alb_res.total_matches, 1);
+    assert!(matches!(&alb_res.entries[0], BrowseEntry::Container { upnp_class, album: Some(a), .. } if *upnp_class == "object.container.album.musicAlbum" && a == "Kind of Blue"));
+
+    let art_res = search_upnp(
+        r#"upnp:class derivedfrom "object.container.person.musicArtist" and dc:title contains "Pink""#,
+        "",
+        0,
+        20,
+        &idx,
+        &cfg,
+        &cp,
+        None,
+    );
+    assert_eq!(art_res.total_matches, 1);
+
+    let pl_res = search_upnp(
+        r#"upnp:class derivedfrom "object.container.playlistContainer" and dc:title contains "Jazz""#,
+        "",
+        0,
+        20,
+        &idx,
+        &cfg,
+        &cp,
+        None,
+    );
+    assert_eq!(pl_res.total_matches, 1);
+
+    // 2. Smart Folder query evaluator & browsing
+    assert!(matches_smart_query(&idx.tracks[1], "genre:Jazz hires plays==0 !album:Live", now, 0, None));
+    assert!(!matches_smart_query(&idx.tracks[3], "genre:Jazz hires plays==0", now, 5, None));
+    let sf_ref = ObjectRef::SmartFolder { index: 0, stream_override: None }.encode();
+    let tree = parse_browse_tree(DEFAULT_BROWSE_TREE_TEXT);
+    let sf_entries = browse_object(&sf_ref, false, 0, 50, "", &tree, &idx, &counters, &cfg, &cp, &[], &[], None);
+    assert_eq!(sf_entries.total_matches, 2); // Both Miles Davis hi-res unplayed tracks
+
+    // 3. Smart Shuffle respects artist spacing when distinct artists exist
+    let refs: Vec<&Track> = idx.tracks.iter().collect();
+    cfg.smart_shuffle_enabled = true;
+    cfg.smart_shuffle_artist_spacing = 1;
+    let shuffled = smart_shuffle_tracks(refs, &counters, &cfg, 5);
+    assert_eq!(shuffled.len(), 5);
+    // With 3 artists (2 Miles, 2 Pink Floyd, 1 Glenn Gould) and spacing=1, first 3 picks shouldn't repeat back-to-back
+    assert_ne!(shuffled[0].album_artist, shuffled[1].album_artist);
+
+    // 4. Custom Album & Track Title Templates
+    cfg.album_title_template = "[{year}] {album} [{bits}/{khz}]".to_string();
+    assert_eq!(
+        format_album_title("Dark Side", "Pink Floyd", Some(1973), 24, 96_000, "FLAC", &cfg),
+        "[1973] Dark Side [24/96]"
+    );
+    cfg.track_title_template = "{track:02}. {title} [{format} {bits}/{khz}]".to_string();
+    assert_eq!(
+        format_track_title(&idx.tracks[0], true, &cfg, &cp),
+        "01. Aria [FLAC 24/96]"
+    );
+
+    // 5. Configurable ignored sort articles
+    assert_eq!(move_article_to_suffix("A Perfect Circle", &["The", "A", "An"]), "Perfect Circle, A");
+    assert_eq!(move_article_to_suffix("Die Ärzte", &["The", "Der", "Die", "Das"]), "Ärzte, Die");
+
+    // 6. Per-device per-format transcoding overrides (WiiM Ultra profile)
+    let wiim_rules = "=WiiM\n[Transcode:wma=flac]\n[Transcode:dsf=dop]\n[MaxFreq:48000]\n";
+    let wiim_cp = evaluate_cp_overrides(wiim_rules, "WiiM-Home/2.9", "192.168.1.39");
+    assert_eq!(resolve_stream_mode(&idx.tracks[3], &cfg, &wiim_cp, None), EffectiveStream::Flac); // WMA -> FLAC
+    assert_eq!(resolve_stream_mode(&idx.tracks[1], &cfg, &wiim_cp, None), EffectiveStream::Dop);  // DSF -> DoP
+    assert_eq!(resolve_stream_mode(&idx.tracks[0], &cfg, &wiim_cp, None), EffectiveStream::Wav);  // 96kHz FLAC exceeds MaxFreq:48000 -> WAV
+    assert_eq!(resolve_stream_mode(&idx.tracks[2], &cfg, &wiim_cp, None), EffectiveStream::Direct); // 44.1kHz FLAC -> bit-perfect Direct
+
+    // 7. Cross-platform playlist path remapping
+    let remaps = vec![
+        ("z:/music/".to_string(), "/share/Multimedia/Music/".to_string()),
+        ("/volumes/music/".to_string(), "/share/Multimedia/Music/".to_string()),
+    ];
+    assert_eq!(
+        remap_playlist_entry(r"Z:\Music\Miles Davis\Kind of Blue\01.flac", &remaps),
+        "/share/Multimedia/Music/Miles Davis/Kind of Blue/01.flac"
+    );
+    assert_eq!(
+        remap_playlist_entry("/Volumes/Music/Pink Floyd/Time.flac", &remaps),
+        "/share/Multimedia/Music/Pink Floyd/Time.flac"
+    );
 }

@@ -310,7 +310,7 @@ pub fn run_scan(
     }
 
     let path_to_id: HashMap<&str, u64> = tracks.iter().map(|t| (t.path.as_str(), t.id)).collect();
-    let playlists = parse_playlists(&playlist_files, &path_to_id);
+    let playlists = parse_playlists(&playlist_files, &path_to_id, &cfg.playlist_path_remaps);
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let scanned_count = scanned_counter.load(Ordering::Relaxed);
@@ -427,6 +427,8 @@ fn scan_single_file(
         conductors: Vec::new(),
         genres: Vec::new(),
         styles: Vec::new(),
+        disc_subtitle: String::new(),
+        movement: String::new(),
         orchestra: String::new(),
         soloists: String::new(),
         chorus: String::new(),
@@ -578,6 +580,12 @@ fn scan_single_file(
             if let Some(first) = track.styles.first() {
                 track.style = first.clone();
             }
+            if let Some(v) = t.get_string(&ItemKey::SetSubtitle) {
+                track.disc_subtitle = v.trim().to_string();
+            }
+            if let Some(v) = t.get_string(&ItemKey::Movement) {
+                track.movement = v.trim().to_string();
+            }
             if let Some(v) = t.get_string(&ItemKey::EncoderSoftware) {
                 track.encoder = v.trim().to_string();
             }
@@ -614,6 +622,16 @@ fn scan_single_file(
                 if let ItemKey::Unknown(raw_key) = item.key() {
                     let k = raw_key.trim().to_ascii_lowercase();
                     match k.as_str() {
+                        "discsubtitle" | "setsubtitle" | "tsst" | "disc_subtitle" => {
+                            if track.disc_subtitle.is_empty() {
+                                track.disc_subtitle = val_trim.to_string();
+                            }
+                        }
+                        "movement" | "movementname" | "mvnm" => {
+                            if track.movement.is_empty() {
+                                track.movement = val_trim.to_string();
+                            }
+                        }
                         "orchestra" | "ensemble" => {
                             if track.orchestra.is_empty() {
                                 track.orchestra = val_trim.to_string();
@@ -764,6 +782,8 @@ fn apply_ffprobe_metadata(
                     "genre" => track.genre = s.to_string(),
                     "composer" => track.composer = s.to_string(),
                     "conductor" => track.conductor = s.to_string(),
+                    "discsubtitle" | "setsubtitle" | "tsst" => track.disc_subtitle = s.to_string(),
+                    "movement" | "movementname" | "mvnm" => track.movement = s.to_string(),
                     "orchestra" => track.orchestra = s.to_string(),
                     "soloists" | "soloist" => track.soloists = s.to_string(),
                     "chorus" => track.chorus = s.to_string(),
@@ -921,27 +941,43 @@ fn normalize_track(track: &mut Track, cfg: &AppConfig) {
         MultiDiscHandling::LeaveUntouched => {}
     }
 
+    let articles: Vec<&str> = cfg
+        .sort_ignore_articles
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let art_list: Vec<&str> = if articles.is_empty() {
+        vec!["The"]
+    } else {
+        articles
+    };
+
     match cfg.the_handling {
         TheHandling::ConvertToSuffix => {
-            track.artist = move_the_to_suffix(&track.artist);
-            track.album_artist = move_the_to_suffix(&track.album_artist);
-            track.album = move_the_to_suffix(&track.album);
-            track.artists = track.artists.iter().map(|s| move_the_to_suffix(s)).collect();
+            track.artist = move_article_to_suffix(&track.artist, &art_list);
+            track.album_artist = move_article_to_suffix(&track.album_artist, &art_list);
+            track.album = move_article_to_suffix(&track.album, &art_list);
+            track.artists = track
+                .artists
+                .iter()
+                .map(|s| move_article_to_suffix(s, &art_list))
+                .collect();
             track.album_artists = track
                 .album_artists
                 .iter()
-                .map(|s| move_the_to_suffix(s))
+                .map(|s| move_article_to_suffix(s, &art_list))
                 .collect();
         }
         TheHandling::Smart => {
             if track.artist_sort.is_empty() {
-                track.artist_sort = move_the_to_suffix(&track.artist);
+                track.artist_sort = move_article_to_suffix(&track.artist, &art_list);
             }
             if track.album_artist_sort.is_empty() {
-                track.album_artist_sort = move_the_to_suffix(&track.album_artist);
+                track.album_artist_sort = move_article_to_suffix(&track.album_artist, &art_list);
             }
             if track.album_sort.is_empty() {
-                track.album_sort = move_the_to_suffix(&track.album);
+                track.album_sort = move_article_to_suffix(&track.album, &art_list);
             }
         }
         TheHandling::LeaveAsIs => {}
@@ -1025,11 +1061,27 @@ fn strip_disc_suffix(album: &str) -> String {
 }
 
 pub fn move_the_to_suffix(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix("The ").or_else(|| s.strip_prefix("the ")) {
-        format!("{rest}, The")
-    } else {
-        s.to_string()
+    move_article_to_suffix(s, &["The"])
+}
+
+pub fn move_article_to_suffix(s: &str, articles: &[&str]) -> String {
+    let trimmed = s.trim();
+    for art in articles {
+        let prefix = format!("{art} ");
+        if trimmed.len() > prefix.len()
+            && trimmed
+                .get(0..prefix.len())
+                .map(|p| p.eq_ignore_ascii_case(&prefix))
+                .unwrap_or(false)
+        {
+            let orig_art = &trimmed[0..art.len()];
+            let rest = trimmed[prefix.len()..].trim();
+            if !rest.is_empty() {
+                return format!("{rest}, {orig_art}");
+            }
+        }
     }
+    trimmed.to_string()
 }
 
 fn parse_db_value(s: &str) -> Option<f32> {
@@ -1124,7 +1176,64 @@ fn process_artwork(raw: &[u8], mime: &str, cfg: &AppConfig) -> (Vec<u8>, String,
     }
 }
 
-fn parse_playlists(files: &[PathBuf], path_to_id: &HashMap<&str, u64>) -> Vec<Playlist> {
+pub fn remap_playlist_entry(raw_entry: &str, remaps: &[(String, String)]) -> String {
+    let mut s = raw_entry.trim().to_string();
+    if let Some(rest) = s.strip_prefix("file://") {
+        s = rest.to_string();
+    }
+    let normalized = s.replace('\\', "/");
+    let low = normalized.to_ascii_lowercase();
+    for (from_norm, to_norm) in remaps {
+        if low.starts_with(from_norm) {
+            let tail = &normalized[from_norm.len()..];
+            let tail_clean = tail.trim_start_matches('/');
+            let base_clean = to_norm.trim_end_matches('/');
+            return format!("{base_clean}/{tail_clean}");
+        }
+    }
+    normalized
+}
+
+fn parse_playlist_remaps(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let pair = line.split_once("=>").or_else(|| line.split_once('='));
+        if let Some((from, to)) = pair {
+            let f = from.trim().replace('\\', "/").to_ascii_lowercase();
+            let t = to.trim().replace('\\', "/");
+            if !f.is_empty() && !t.is_empty() {
+                out.push((f, t));
+            }
+        }
+    }
+    // Longest prefix matches first
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    out
+}
+
+fn parse_playlists(
+    files: &[PathBuf],
+    path_to_id: &HashMap<&str, u64>,
+    remap_text: &str,
+) -> Vec<Playlist> {
+    let remaps = parse_playlist_remaps(remap_text);
+
+    // Build case-insensitive & 2-component suffix fallback map for cross-platform playlists
+    let mut lower_map: HashMap<String, u64> = HashMap::with_capacity(path_to_id.len());
+    let mut suffix_map: HashMap<String, u64> = HashMap::with_capacity(path_to_id.len());
+    for (&p, &id) in path_to_id {
+        let low = p.replace('\\', "/").to_ascii_lowercase();
+        lower_map.insert(low.clone(), id);
+        let parts: Vec<&str> = low.rsplit('/').take(2).collect();
+        if parts.len() == 2 {
+            suffix_map.entry(format!("{}/{}", parts[1], parts[0])).or_insert(id);
+        }
+    }
+
     let mut out = Vec::new();
     for p in files {
         let Ok(content) = fs::read_to_string(p) else {
@@ -1144,7 +1253,7 @@ fn parse_playlists(files: &[PathBuf], path_to_id: &HashMap<&str, u64>) -> Vec<Pl
 
         let mut track_ids = Vec::new();
         for raw_line in content.lines() {
-            let line = raw_line.trim();
+            let line = raw_line.trim().trim_start_matches('\u{feff}');
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -1161,19 +1270,32 @@ fn parse_playlists(files: &[PathBuf], path_to_id: &HashMap<&str, u64>) -> Vec<Pl
             } else {
                 line
             };
-            let normalized = entry.replace('\\', "/");
-            let candidate = if Path::new(&normalized).is_absolute() {
-                PathBuf::from(&normalized)
+            let remapped = remap_playlist_entry(entry, &remaps);
+            let candidate = if Path::new(&remapped).is_absolute() {
+                PathBuf::from(&remapped)
             } else {
-                parent.join(&normalized)
+                parent.join(&remapped)
             };
             let resolved = candidate
                 .canonicalize()
                 .unwrap_or(candidate)
                 .to_string_lossy()
                 .to_string();
-            if let Some(&id) = path_to_id.get(resolved.as_str()) {
+
+            if let Some(&id) = path_to_id
+                .get(resolved.as_str())
+                .or_else(|| lower_map.get(&resolved.to_ascii_lowercase()))
+            {
                 track_ids.push(id);
+            } else {
+                let low = remapped.to_ascii_lowercase();
+                let parts: Vec<&str> = low.rsplit('/').take(2).collect();
+                if parts.len() == 2 {
+                    let key = format!("{}/{}", parts[1], parts[0]);
+                    if let Some(&id) = suffix_map.get(&key) {
+                        track_ids.push(id);
+                    }
+                }
             }
         }
         if !track_ids.is_empty() {

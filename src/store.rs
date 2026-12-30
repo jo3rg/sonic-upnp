@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const TRACKS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("tracks_v2");
+const TRACKS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("tracks_v3");
 const PLAY_HISTORY_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("play_history_v1");
 const PLAYLISTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("playlists_v1");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta_v1");

@@ -112,7 +112,7 @@
           <div class="block-head">
             <div>
               <h2>UPnP Browse Tree</h2>
-              <p class="muted small">Customize the container hierarchy exposed to UPnP control points. Uses the directives (<code class="inline">{_a_to_z_}</code>, <code class="inline">{_no_track_list_}</code>).</p>
+              <p class="muted small">Drag rows to reorder (or drop on the right half of a row to nest), or switch to plain text with directives (<code class="inline">{_a_to_z_}</code>, <code class="inline">{_no_track_list_}</code>).</p>
             </div>
             <div class="btn-group">
               <button id="bt-mode-visual" type="button" class="btn btn-secondary active-toggle">Visual</button>
@@ -130,6 +130,23 @@
               <textarea id="bt-raw-text" class="code-area" rows="22" spellcheck="false"></textarea>
             </label>
           </div>
+        </div>
+
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2>Smart Folders (rule-based virtual containers)</h2>
+              <p class="muted small">Exposed under <code class="inline">Additional → Smart Folders</code>. Combine clauses like <code class="inline">genre:Jazz year&gt;=1960 bits&gt;=24 plays==0 !album:Live hires</code>.</p>
+            </div>
+            <div class="btn-group">
+              <button id="sf-add" type="button" class="btn btn-secondary">+ Add smart folder</button>
+              <button type="button" class="btn btn-primary js-save-config">Save smart folders</button>
+            </div>
+          </div>
+          <table class="data-table">
+            <thead><tr><th>Name</th><th>Rule query</th><th>View</th><th>Limit</th><th></th></tr></thead>
+            <tbody id="smart-folders-tbody"></tbody>
+          </table>
         </div>
       </section>
 
@@ -160,6 +177,10 @@
               <input id="playlist-folder-manual" type="text" placeholder="/share/Multimedia/Playlists" aria-label="Playlist folder path">
               <button id="btn-add-playlist-manual" type="button" class="btn btn-secondary">Add path</button>
             </div>
+            <label class="field" style="margin-top:12px;">
+              <span>Cross-platform playlist path remapping (<code class="inline">from=&gt;to</code>, one per line)</span>
+              <textarea id="cfg-playlist-remaps" class="code-area" rows="3" spellcheck="false" placeholder="Z:\Music\=&gt;/share/Multimedia/Music/&#10;/Volumes/Music/=&gt;/share/Multimedia/Music/"></textarea>
+            </label>
           </div>
         </div>
         <div class="row-end">
@@ -277,14 +298,20 @@
                 <span>Forced periodic rescan interval (minutes, 0 = disabled)</span>
                 <input id="cfg-interval" type="number" min="0" max="10080">
               </label>
-              <label class="field">
-                <span>'The' Artist &amp; Album handling</span>
-                <select id="cfg-the">
-                  <option value="smart">Smart: generate missing sorting tags</option>
-                  <option value="convert_to_suffix">Convert to [value], The</option>
-                  <option value="leave_as_is">Leave as is</option>
-                </select>
-              </label>
+              <div class="grid-2">
+                <label class="field">
+                  <span>Leading article handling</span>
+                  <select id="cfg-the">
+                    <option value="smart">Smart: generate missing sorting tags</option>
+                    <option value="convert_to_suffix">Convert to [value], Article</option>
+                    <option value="leave_as_is">Leave as is</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Ignored sort articles (comma-separated)</span>
+                  <input id="cfg-sort-articles" type="text" placeholder="The, A, An, Der, Die, Das">
+                </label>
+              </div>
               <label class="field">
                 <span>Multi-disc album handling</span>
                 <select id="cfg-multidisc">
@@ -328,16 +355,43 @@
                   <option value="ignore_sort">Ignore Sort Values</option>
                 </select>
               </label>
-              <label class="field">
-                <span>A to Z selection grouping</span>
-                <select id="cfg-az">
-                  <option value="single">A, B, C…</option>
-                  <option value="two">AB, CD, EF…</option>
-                  <option value="three">ABC, DEF, GHI…</option>
-                  <option value="four">ABCD, EFGH, IJKL…</option>
-                  <option value="five">ABCDE, FGHIJ, KLMNO…</option>
-                </select>
-              </label>
+              <div class="grid-2">
+                <label class="field">
+                  <span>A to Z selection grouping</span>
+                  <select id="cfg-az">
+                    <option value="single">A, B, C…</option>
+                    <option value="two">AB, CD, EF…</option>
+                    <option value="three">ABC, DEF, GHI…</option>
+                    <option value="four">ABCD, EFGH, IJKL…</option>
+                    <option value="five">ABCDE, FGHIJ, KLMNO…</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Auto A–Z threshold (0 = manual per node)</span>
+                  <input id="cfg-auto-az" type="number" min="0" max="5000" placeholder="0">
+                </label>
+              </div>
+              <div class="grid-2">
+                <label class="field">
+                  <span>Custom album title template (blank = default)</span>
+                  <input id="cfg-album-tpl" type="text" placeholder="[{year}] {album} [{bits}/{khz}]">
+                </label>
+                <label class="field">
+                  <span>Custom track title template (blank = default)</span>
+                  <input id="cfg-track-tpl" type="text" placeholder="{track:02}. {title} [{format} {bits}/{khz}]">
+                </label>
+              </div>
+              <label class="check"><input id="cfg-smart-shuffle" type="checkbox"> Smart Shuffle (space out repeated artists &amp; favor unplayed tracks)</label>
+              <div class="grid-2">
+                <label class="field">
+                  <span>Smart Shuffle artist spacing (tracks)</span>
+                  <input id="cfg-shuffle-spacing" type="number" min="0" max="20">
+                </label>
+                <label class="field">
+                  <span>Smart Shuffle unplayed weight (1.0–10.0)</span>
+                  <input id="cfg-shuffle-weight" type="number" step="0.5" min="1" max="10">
+                </label>
+              </div>
               <label class="check"><input id="cfg-track-prefix" type="checkbox"> [track #] - [title] for album tracks</label>
               <label class="check"><input id="cfg-va-prefix" type="checkbox"> [artist] - [title] for Various Artist album tracks</label>
               <label class="check"><input id="cfg-title-artist" type="checkbox"> [title] - [artist] for Title listing</label>
@@ -455,9 +509,12 @@
           <div class="block">
             <div class="block-head">
               <h2>Control point overrides</h2>
-              <button id="btn-reset-overrides" type="button" class="btn btn-quiet">Load defaults</button>
+              <div class="btn-group">
+                <button id="btn-wiim-preset" type="button" class="btn btn-secondary">Insert WiiM Ultra preset</button>
+                <button id="btn-reset-overrides" type="button" class="btn btn-quiet">Load defaults</button>
+              </div>
             </div>
-            <p class="muted small">Section headers like <code class="inline">=PLAYSTATION 3</code> followed by <code class="inline">[ForceToWAVE]</code>, <code class="inline">[ForceToLPCM]</code>, <code class="inline">[ForceToMP3]</code>, <code class="inline">[SimpleBrowse]</code>, <code class="inline">[NoBrowse]</code>.</p>
+            <p class="muted small">Headers like <code class="inline">=WiiM</code> or <code class="inline">=PLAYSTATION 3</code> followed by <code class="inline">[Transcode:wma=flac]</code>, <code class="inline">[Transcode:dsf=dop]</code>, <code class="inline">[MaxFreq:48000]</code>, <code class="inline">[MaxBits:16]</code>, <code class="inline">[ForceToWAVE]</code>, <code class="inline">[SimpleBrowse]</code>, <code class="inline">[NoBrowse]</code>.</p>
             <textarea id="cfg-cp-overrides" class="code-area" rows="10" spellcheck="false" aria-label="Control point overrides"></textarea>
           </div>
 

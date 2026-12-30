@@ -79,20 +79,15 @@ impl LibraryIndex {
         self.track_by_id.get(&id).and_then(|&idx| self.tracks.get(idx))
     }
 
-    /// Evaluate UPnP ContentDirectory SearchCriteria (e.g. `dc:title contains "miles" or upnp:artist contains "miles"`).
+    /// Evaluate UPnP ContentDirectory SearchCriteria for audio tracks (supports multi-value tags and parentheses).
     pub fn search_tracks(&self, criteria: &str, max_results: usize) -> Vec<&Track> {
-        let trimmed = criteria.trim();
-        if trimmed.is_empty() || trimmed == "*" {
+        let parsed = parse_search_query(criteria);
+        if parsed.clauses.is_empty() {
             return self.tracks.iter().take(max_results).collect();
         }
-        let clauses = parse_search_clauses(trimmed);
-        if clauses.is_empty() {
-            return self.tracks.iter().take(max_results).collect();
-        }
-
         let mut results = Vec::new();
         for t in &self.tracks {
-            if matches_clauses(t, &clauses) {
+            if matches_track_clauses(t, &parsed.clauses) {
                 results.push(t);
                 if results.len() >= max_results {
                     break;
@@ -103,27 +98,51 @@ impl LibraryIndex {
     }
 }
 
-#[derive(Debug)]
-enum SearchOp {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchClass {
+    Any,
+    Track,
+    Album,
+    Artist,
+    Composer,
+    Genre,
+    Playlist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchOp {
     Contains,
     Equals,
-    DerivedFrom,
 }
 
-#[derive(Debug)]
-struct SearchClause {
-    field: String,
-    op: SearchOp,
-    value: String,
-    join_or: bool,
+#[derive(Debug, Clone)]
+pub struct SearchClause {
+    pub field: String,
+    pub op: SearchOp,
+    pub value: String,
+    pub join_or: bool,
 }
 
-fn parse_search_clauses(criteria: &str) -> Vec<SearchClause> {
+#[derive(Debug, Clone)]
+pub struct ParsedSearch {
+    pub target_class: SearchClass,
+    pub clauses: Vec<SearchClause>,
+}
+
+pub fn parse_search_query(criteria: &str) -> ParsedSearch {
+    let trimmed = criteria.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return ParsedSearch {
+            target_class: SearchClass::Any,
+            clauses: Vec::new(),
+        };
+    }
+
+    let mut target_class = SearchClass::Any;
     let mut clauses = Vec::new();
-    let cleaned = criteria.replace(['(', ')'], " ");
+    let cleaned = trimmed.replace(['(', ')'], " ");
     let mut join_or = false;
 
-    // Split on top-level `and` / `or` preserving quoted values
     let tokens = tokenize_search(&cleaned);
     let mut i = 0;
     while i < tokens.len() {
@@ -142,10 +161,27 @@ fn parse_search_clauses(criteria: &str) -> Vec<SearchClause> {
             let field = tokens[i].to_ascii_lowercase();
             let op_str = tokens[i + 1].to_ascii_lowercase();
             let val = tokens[i + 2].trim_matches('"').to_ascii_lowercase();
+
+            if field == "upnp:class" && (op_str == "derivedfrom" || op_str == "=") {
+                if val.contains("musicalbum") || val.contains(".album") {
+                    target_class = SearchClass::Album;
+                } else if val.contains("musicartist") || val.contains(".person") {
+                    target_class = SearchClass::Artist;
+                } else if val.contains("musicgenre") || val.contains(".genre") {
+                    target_class = SearchClass::Genre;
+                } else if val.contains("playlist") {
+                    target_class = SearchClass::Playlist;
+                } else if val.contains("audioitem") || val.contains("musictrack") {
+                    target_class = SearchClass::Track;
+                }
+                join_or = false;
+                i += 3;
+                continue;
+            }
+
             let op = match op_str.as_str() {
                 "contains" => Some(SearchOp::Contains),
                 "=" => Some(SearchOp::Equals),
-                "derivedfrom" => Some(SearchOp::DerivedFrom),
                 _ => None,
             };
             if let Some(op) = op {
@@ -162,7 +198,11 @@ fn parse_search_clauses(criteria: &str) -> Vec<SearchClause> {
         }
         i += 1;
     }
-    clauses
+
+    ParsedSearch {
+        target_class,
+        clauses,
+    }
 }
 
 fn tokenize_search(s: &str) -> Vec<String> {
@@ -189,29 +229,45 @@ fn tokenize_search(s: &str) -> Vec<String> {
     out
 }
 
-fn matches_clauses(t: &Track, clauses: &[SearchClause]) -> bool {
+pub fn eval_text_match(haystack: &str, op: SearchOp, needle_lower: &str) -> bool {
+    let low = haystack.to_ascii_lowercase();
+    match op {
+        SearchOp::Contains => low.contains(needle_lower),
+        SearchOp::Equals => low == needle_lower,
+    }
+}
+
+pub fn matches_track_clauses(t: &Track, clauses: &[SearchClause]) -> bool {
     let mut acc = true;
     for (idx, c) in clauses.iter().enumerate() {
-        let hit = match c.op {
-            SearchOp::DerivedFrom => c.value.contains("audioitem") || c.value == "object",
-            SearchOp::Contains | SearchOp::Equals => {
-                let target = match c.field.as_str() {
-                    "dc:title" => t.title.as_str(),
-                    "upnp:artist" | "dc:creator" => t.artist.as_str(),
-                    "upnp:albumartist" => t.album_artist.as_str(),
-                    "upnp:album" => t.album.as_str(),
-                    "upnp:genre" => t.genre.as_str(),
-                    "upnp:composer" => t.composer.as_str(),
-                    "upnp:class" => "object.item.audioitem.musictrack",
-                    _ => t.title.as_str(),
-                };
-                let t_low = target.to_ascii_lowercase();
-                match c.op {
-                    SearchOp::Contains => t_low.contains(&c.value),
-                    SearchOp::Equals => t_low == c.value,
-                    SearchOp::DerivedFrom => true,
-                }
+        let hit = match c.field.as_str() {
+            "dc:title" => {
+                eval_text_match(&t.title, c.op, &c.value)
+                    || (!t.movement.is_empty() && eval_text_match(&t.movement, c.op, &c.value))
             }
+            "upnp:artist" | "dc:creator" => {
+                eval_text_match(&t.artist, c.op, &c.value)
+                    || t.artists.iter().any(|a| eval_text_match(a, c.op, &c.value))
+                    || eval_text_match(&t.album_artist, c.op, &c.value)
+            }
+            "upnp:albumartist" => {
+                eval_text_match(&t.album_artist, c.op, &c.value)
+                    || t.album_artists.iter().any(|a| eval_text_match(a, c.op, &c.value))
+            }
+            "upnp:album" => {
+                eval_text_match(&t.album, c.op, &c.value)
+                    || (!t.disc_subtitle.is_empty()
+                        && eval_text_match(&t.disc_subtitle, c.op, &c.value))
+            }
+            "upnp:genre" => {
+                eval_text_match(&t.genre, c.op, &c.value)
+                    || t.genres.iter().any(|g| eval_text_match(g, c.op, &c.value))
+            }
+            "upnp:composer" => {
+                eval_text_match(&t.composer, c.op, &c.value)
+                    || t.composers.iter().any(|x| eval_text_match(x, c.op, &c.value))
+            }
+            _ => eval_text_match(&t.title, c.op, &c.value),
         };
         if idx == 0 {
             acc = hit;
